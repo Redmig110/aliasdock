@@ -1,0 +1,1316 @@
+import asyncio
+import json
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import ANY, AsyncMock, MagicMock, patch
+
+from aiohttp import web
+from aiohttp.test_utils import TestClient, TestServer
+from click.testing import CliRunner
+
+from hidemyemail_generator.inbox import (
+    MessageDeletion,
+    MessageOperationConflictError,
+    MessageOperationInProgressError,
+    MessageOperationUnknownError,
+    StaleMessageReferenceError,
+    connect_db,
+    get_address,
+    load_config,
+    upsert_address,
+)
+from hidemyemail_generator.outbox import SmtpDelivery, load_smtp_config
+from hidemyemail_generator.web import (
+    INBOX_EVENT_BROKER_KEY,
+    InboxEventBroker,
+    WebConfig,
+    create_app,
+    handle_events,
+    main as web_main,
+)
+
+
+class FakeHideMyEmail:
+    generated = 0
+    listed_rows = []
+    deactivated = []
+    deleted = []
+    updated_metadata = []
+
+    def __init__(self, cookies: str, region: str, maildomain_host: str = ""):
+        self.cookies = cookies
+        self.region = region
+        self.maildomain_host = maildomain_host
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, exc_type, exc_value, traceback):
+        return None
+
+    async def generate_email(self) -> dict:
+        type(self).generated += 1
+        email = f"alias-{type(self).generated}@icloud.com"
+        return {"success": True, "result": {"hme": email}}
+
+    async def reserve_email(self, email: str, label: str, note: str) -> dict:
+        return {"success": True, "result": {"hme": email}}
+
+    async def list_email(self) -> dict:
+        return {"success": True, "result": {"hmeEmails": type(self).listed_rows}}
+
+    async def deactivate_email(self, anonymous_id: str) -> dict:
+        type(self).deactivated.append(anonymous_id)
+        return {"success": True, "result": {"message": "success"}}
+
+    async def delete_email(self, anonymous_id: str) -> dict:
+        type(self).deleted.append(anonymous_id)
+        return {"success": True, "result": {"message": "success"}}
+
+    async def update_email_metadata(
+        self, anonymous_id: str, label: str, note: str | None = None
+    ) -> dict:
+        payload = {"anonymousId": anonymous_id, "label": label}
+        if note is not None:
+            payload["note"] = note
+        type(self).updated_metadata.append(payload)
+        for row in type(self).listed_rows:
+            if row.get("anonymousId") == anonymous_id:
+                row["label"] = label
+                if note is not None:
+                    row["note"] = note
+        return {"success": True, "result": {"message": "success"}}
+
+
+class WebApplicationTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.tempdir = tempfile.TemporaryDirectory()
+        self.data_dir = Path(self.tempdir.name)
+        self.config = WebConfig.from_data_dir(self.data_dir)
+        self.client = TestClient(
+            TestServer(create_app(self.config, enable_inbox_push=False))
+        )
+        await self.client.start_server()
+
+    async def asyncTearDown(self):
+        await self.client.close()
+        self.tempdir.cleanup()
+
+    async def test_serves_dashboard_with_security_headers(self):
+        response = await self.client.get("/")
+
+        self.assertEqual(response.status, 200)
+        self.assertIn("text/html", response.headers["Content-Type"])
+        self.assertEqual(response.headers["X-Content-Type-Options"], "nosniff")
+        self.assertIn("default-src 'self'", response.headers["Content-Security-Policy"])
+        page = await response.text()
+        self.assertIn("<title>AliasDock | 本地控制台</title>", page)
+        self.assertIn("<strong>AliasDock</strong>", page)
+        self.assertIn('id="smtp-config-form"', page)
+        self.assertIn('id="compose-dialog"', page)
+        self.assertIn('id="imap-trash-folder"', page)
+        self.assertIn('id="message-resolution-dialog"', page)
+        self.assertIn('id="message-detail-dialog"', page)
+        self.assertIn('/assets/app.css?v=2.0.0-23', page)
+        self.assertIn('/assets/app.js?v=2.0.0-23', page)
+        self.assertIn('id="message-search"', page)
+        self.assertIn('aria-label="搜索邮件"', page)
+        self.assertIn('id="select-all-messages"', page)
+        self.assertIn('id="select-all-messages-mobile"', page)
+        self.assertIn('id="message-batch-actions"', page)
+        self.assertIn('id="batch-trash-button"', page)
+        self.assertIn('id="batch-permanent-button"', page)
+        self.assertIn('id="inbox-push-status"', page)
+        self.assertIn('<th scope="col">操作</th>', page)
+        self.assertIn('class="table-surface addresses-table-surface"', page)
+        self.assertIn('class="icon-button sidebar-theme-button"', page)
+        self.assertIn('class="stacked-form imap-settings-form"', page)
+        self.assertIn('id="address-label-dialog"', page)
+        self.assertIn('id="address-label-form"', page)
+        self.assertIn('id="address-label-local-button"', page)
+        self.assertIn('id="address-label-save-button"', page)
+        self.assertIn('仅本地', page)
+        self.assertIn('同步 iCloud', page)
+        self.assertIn('data-view="dashboard" aria-label="概览" title="概览"', page)
+        self.assertIn('data-view="addresses" aria-label="地址" title="地址"', page)
+        self.assertIn('data-view="inbox" aria-label="收件台" title="收件台"', page)
+        self.assertIn('data-view="settings" aria-label="设置" title="设置"', page)
+
+    async def test_ui_styles_preserve_responsive_quality_contracts(self):
+        response = await self.client.get("/assets/app.css")
+
+        self.assertEqual(response.status, 200)
+        stylesheet = await response.text()
+        self.assertRegex(
+            stylesheet,
+            r"(?s)\.copy-button\s*\{[^}]*width:\s*44px;[^}]*height:\s*44px;",
+        )
+        self.assertRegex(
+            stylesheet,
+            r"(?s)\.message-subject-button\s*\{[^}]*min-height:\s*44px;",
+        )
+        self.assertRegex(
+            stylesheet,
+            r"(?s)@media \(max-width: 900px\).*?"
+            r"\.addresses-table-surface \.data-table\s*\{[^}]*min-width:\s*0;",
+        )
+        self.assertIn("repeat(auto-fit, minmax(220px, 1fr))", stylesheet)
+        self.assertRegex(
+            stylesheet,
+            r"(?s)\.trash-message-button\s*\{[^}]*color:\s*var\(--amber\);",
+        )
+        self.assertRegex(
+            stylesheet,
+            r"(?s)\.delete-button\s*\{[^}]*color:\s*var\(--danger\);",
+        )
+        self.assertRegex(
+            stylesheet,
+            r"(?s)\.sidebar-footer\s*\{[^}]*display:\s*grid;",
+        )
+        self.assertRegex(
+            stylesheet,
+            r"(?s)#cookie-content\s*\{[^}]*min-height:\s*196px;",
+        )
+        self.assertRegex(
+            stylesheet,
+            r"(?s)\.imap-settings-form\s*\{[^}]*grid-template-columns:\s*"
+            r"repeat\(2,\s*minmax\(0,\s*1fr\)\);",
+        )
+
+        response = await self.client.get("/assets/app.js")
+        self.assertEqual(response.status, 200)
+        script = await response.text()
+        self.assertIn('/api/addresses/label', script)
+        self.assertIn('/api/icloud/addresses/label', script)
+        self.assertIn('theme-toggle-label', script)
+
+    async def test_status_initializes_empty_local_store(self):
+        response = await self.client.get("/api/status")
+        payload = await response.json()
+
+        self.assertEqual(response.status, 200)
+        self.assertTrue(payload["ok"])
+        self.assertEqual(payload["data"]["counts"]["addresses"], 0)
+        self.assertFalse(payload["data"]["cookie"]["configured"])
+        self.assertFalse(payload["data"]["inbox"]["configured"])
+        self.assertFalse(payload["data"]["smtp"]["configured"])
+        self.assertEqual(payload["data"]["inboxPush"]["status"], "disabled")
+
+    async def test_event_stream_sends_status_and_inbox_updates(self):
+        response = await self.client.get("/api/events")
+
+        self.assertEqual(response.status, 200)
+        self.assertIn("text/event-stream", response.headers["Content-Type"])
+        initial_event = await self._read_sse_event(response)
+        self.assertEqual(initial_event["type"], "inbox_status")
+        self.assertEqual(initial_event["status"], "disabled")
+
+        broker = self.client.server.app[INBOX_EVENT_BROKER_KEY]
+        broker.publish(
+            {
+                "type": "inbox_updated",
+                "reason": "idle",
+                "inserted": 2,
+                "at": "2026-07-25T00:00:00+00:00",
+            }
+        )
+        update_event = await self._read_sse_event(response)
+
+        self.assertEqual(update_event["type"], "inbox_updated")
+        self.assertEqual(update_event["reason"], "idle")
+        self.assertEqual(update_event["inserted"], 2)
+        response.close()
+
+    async def test_event_stream_unsubscribes_when_prepare_fails(self):
+        broker = InboxEventBroker(enabled=True)
+        request = MagicMock()
+        request.app = {INBOX_EVENT_BROKER_KEY: broker}
+
+        with patch.object(
+            web.StreamResponse,
+            "prepare",
+            new=AsyncMock(side_effect=ConnectionResetError),
+        ):
+            response = await handle_events(request)
+
+        self.assertIsInstance(response, web.StreamResponse)
+        self.assertEqual(len(broker._subscribers), 0)
+
+    async def test_push_service_starts_stops_and_reloads_saved_config(self):
+        push_service = MagicMock()
+        with patch(
+            "hidemyemail_generator.web.InboxPushService",
+            return_value=push_service,
+        ):
+            client = TestClient(TestServer(create_app(self.config)))
+            await client.start_server()
+            try:
+                push_service.start.assert_called_once()
+                response = await client.put(
+                    "/api/inbox/config",
+                    json={
+                        "host": "imap.example.com",
+                        "port": 993,
+                        "username": "person@example.com",
+                        "password": "app-password",
+                        "folder": "INBOX",
+                        "trashFolder": "Deleted Messages",
+                        "useSsl": True,
+                    },
+                )
+                self.assertEqual(response.status, 200)
+                push_service.request_reconnect.assert_called_once()
+            finally:
+                await client.close()
+
+        push_service.stop.assert_called_once()
+
+    async def _read_sse_event(self, response):
+        event_name = None
+        data = None
+        while data is None:
+            line = await asyncio.wait_for(response.content.readline(), timeout=2)
+            self.assertTrue(line)
+            text = line.decode("utf-8").strip()
+            if text.startswith("event:"):
+                event_name = text.split(":", 1)[1].strip()
+            elif text.startswith("data:"):
+                data = json.loads(text.split(":", 1)[1].strip())
+        self.assertEqual(data["type"], event_name)
+        return data
+
+    async def test_searches_messages_across_mail_metadata(self):
+        conn = connect_db(str(self.config.db_file))
+        try:
+            conn.executemany(
+                """
+                INSERT INTO messages(
+                    account_key, folder, uid, uid_validity, sender, recipients,
+                    hme_address, subject, code, body_preview, created_at
+                )
+                VALUES (?, 'INBOX', ?, '42', ?, ?, ?, ?, ?, ?, ?)
+                """,
+                [
+                    (
+                        "account-one",
+                        "1",
+                        "billing@example.com",
+                        "person@example.com",
+                        "alias-one@icloud.com",
+                        "Your checkout receipt",
+                        "",
+                        "Order completed",
+                        "2026-07-25T00:00:00+00:00",
+                    ),
+                    (
+                        "account-one",
+                        "2",
+                        "security@example.com",
+                        "security-user@example.com",
+                        "alias-two@icloud.com",
+                        "Login alert",
+                        "824913",
+                        "Security notice",
+                        "2026-07-25T00:01:00+00:00",
+                    ),
+                    (
+                        "account-one",
+                        "3",
+                        "updates@example.com",
+                        "percent_user@example.com",
+                        "alias-three@icloud.com",
+                        "Usage reached 100%",
+                        "",
+                        "Monthly usage summary",
+                        "2026-07-25T00:02:00+00:00",
+                    ),
+                ],
+            )
+            message_id = conn.execute(
+                "SELECT id FROM messages WHERE uid = '2'"
+            ).fetchone()["id"]
+            conn.execute(
+                """
+                INSERT INTO message_operations(
+                    message_id, action, account_key, source_folder,
+                    source_uid_validity, source_uid, destination_folder,
+                    state, lease_until, updated_at
+                )
+                VALUES (?, 'trash', 'account-one', 'INBOX', '42', '2',
+                        'Old Trash', 'copy_unknown', 0, ?)
+                """,
+                (message_id, "2026-07-25T00:03:00+00:00"),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+        searches = {
+            "checkout": "Your checkout receipt",
+            "security-user@example.com": "Login alert",
+            "alias-two@icloud.com": "Login alert",
+            "824913": "Login alert",
+            "completed": "Your checkout receipt",
+            "%": "Usage reached 100%",
+            "_user": "Usage reached 100%",
+        }
+        for query, expected_subject in searches.items():
+            with self.subTest(query=query):
+                response = await self.client.get("/api/messages", params={"q": query})
+                payload = await response.json()
+
+                self.assertEqual(response.status, 200)
+                self.assertEqual(payload["data"]["total"], 1)
+                self.assertEqual(
+                    payload["data"]["items"][0]["subject"], expected_subject
+                )
+                if query == "alias-two@icloud.com":
+                    item = payload["data"]["items"][0]
+                    self.assertEqual(item["operation_action"], "trash")
+                    self.assertEqual(item["operation_state"], "copy_unknown")
+                    self.assertEqual(item["operation_destination_folder"], "Old Trash")
+                    self.assertEqual(
+                        item["operation_updated_at"],
+                        "2026-07-25T00:03:00+00:00",
+                    )
+
+    async def test_returns_full_body_only_from_message_detail_endpoint(self):
+        full_body = "First line\n\nSecond line\n<script>alert('blocked')</script>"
+        conn = connect_db(str(self.config.db_file))
+        try:
+            cursor = conn.execute(
+                """
+                INSERT INTO messages(
+                    account_key, folder, uid, uid_validity, sender, recipients,
+                    hme_address, subject, code, body_preview, body_text,
+                    received_at, created_at
+                )
+                VALUES ('account-one', 'INBOX', 'detail-1', '42',
+                        'sender@example.com', 'person@example.com',
+                        'alias@icloud.com', 'Complete message', '824913',
+                        'First line Second line', ?, ?, ?)
+                """,
+                (
+                    full_body,
+                    "2026-07-25T00:01:00+00:00",
+                    "2026-07-25T00:01:00+00:00",
+                ),
+            )
+            message_id = cursor.lastrowid
+            legacy_cursor = conn.execute(
+                """
+                INSERT INTO messages(
+                    account_key, folder, uid, uid_validity, sender, recipients,
+                    hme_address, subject, code, body_preview, created_at
+                )
+                VALUES ('account-one', 'INBOX', 'detail-2', '42',
+                        'legacy@example.com', 'person@example.com',
+                        'alias@icloud.com', 'Legacy message', '',
+                        'Only the saved preview', ?)
+                """,
+                ("2026-07-25T00:02:00+00:00",),
+            )
+            legacy_message_id = legacy_cursor.lastrowid
+            conn.commit()
+        finally:
+            conn.close()
+
+        response = await self.client.get("/api/messages", params={"limit": 10})
+        listing = await response.json()
+        listed_item = next(
+            item for item in listing["data"]["items"] if item["id"] == message_id
+        )
+        self.assertNotIn("body", listed_item)
+        self.assertNotIn("body_text", listed_item)
+
+        response = await self.client.get("/api/messages", params={"q": "blocked"})
+        search_result = await response.json()
+        self.assertEqual(search_result["data"]["total"], 1)
+        self.assertEqual(search_result["data"]["items"][0]["id"], message_id)
+
+        response = await self.client.get(f"/api/messages/{message_id}")
+        detail = await response.json()
+        self.assertEqual(response.status, 200)
+        self.assertEqual(detail["data"]["body"], full_body)
+        self.assertTrue(detail["data"]["body_complete"])
+        self.assertEqual(detail["data"]["recipients"], "person@example.com")
+
+        response = await self.client.get(f"/api/messages/{legacy_message_id}")
+        legacy_detail = await response.json()
+        self.assertEqual(legacy_detail["data"]["body"], "Only the saved preview")
+        self.assertFalse(legacy_detail["data"]["body_complete"])
+
+        response = await self.client.get("/api/messages/9223372036854775807")
+        missing = await response.json()
+        self.assertEqual(response.status, 404)
+        self.assertEqual(missing["error"]["code"], "message_not_found")
+
+    async def test_inbox_config_response_masks_password_and_account(self):
+        response = await self.client.put(
+            "/api/inbox/config",
+            json={
+                "host": "imap.example.com",
+                "port": 993,
+                "username": "person@example.com",
+                "password": "app-password",
+                "folder": "INBOX",
+                "trashFolder": "Deleted Messages",
+                "useSsl": True,
+            },
+        )
+        saved = await response.json()
+
+        self.assertEqual(response.status, 200)
+        self.assertTrue(saved["ok"])
+        self.assertNotIn("password", saved["data"])
+        self.assertNotEqual(saved["data"]["account"], "person@example.com")
+
+        response = await self.client.get("/api/inbox/config")
+        loaded = await response.json()
+        self.assertNotIn("password", loaded["data"])
+        self.assertEqual(loaded["data"]["host"], "imap.example.com")
+        self.assertEqual(loaded["data"]["trashFolder"], "Deleted Messages")
+
+    async def test_moves_message_to_trash_through_api(self):
+        await self.client.put(
+            "/api/inbox/config",
+            json={
+                "host": "imap.example.com",
+                "port": 993,
+                "username": "person@example.com",
+                "password": "app-password",
+                "folder": "INBOX",
+                "trashFolder": "Deleted Messages",
+                "useSsl": True,
+            },
+        )
+        with patch(
+            "hidemyemail_generator.web.delete_message",
+            return_value=MessageDeletion(
+                message_id=7,
+                action="trash",
+                folder="INBOX",
+                uid="22",
+            ),
+        ) as deleter:
+            response = await self.client.delete(
+                "/api/messages", json={"id": 7, "action": "trash"}
+            )
+        payload = await response.json()
+
+        self.assertEqual(response.status, 200)
+        self.assertEqual(payload["data"]["id"], 7)
+        self.assertEqual(payload["data"]["action"], "trash")
+        deleter.assert_called_once()
+
+    async def test_reports_stale_message_reference_as_conflict(self):
+        await self.client.put(
+            "/api/inbox/config",
+            json={
+                "host": "imap.example.com",
+                "port": 993,
+                "username": "person@example.com",
+                "password": "app-password",
+                "folder": "INBOX",
+                "trashFolder": "Deleted Messages",
+                "useSsl": True,
+            },
+        )
+        with patch(
+            "hidemyemail_generator.web.delete_message",
+            side_effect=StaleMessageReferenceError("Re-sync the inbox first"),
+        ):
+            response = await self.client.delete(
+                "/api/messages", json={"id": 7, "action": "permanent"}
+            )
+        payload = await response.json()
+
+        self.assertEqual(response.status, 409)
+        self.assertEqual(payload["error"]["code"], "message_reference_stale")
+
+    async def test_resolves_unknown_trash_copy_then_finishes_delete(self):
+        await self.client.put(
+            "/api/inbox/config",
+            json={
+                "host": "imap.example.com",
+                "port": 993,
+                "username": "person@example.com",
+                "password": "app-password",
+                "folder": "INBOX",
+                "trashFolder": "Deleted Messages",
+                "useSsl": True,
+            },
+        )
+        with (
+            patch("hidemyemail_generator.web.resolve_message_operation") as resolver,
+            patch(
+                "hidemyemail_generator.web.delete_message",
+                return_value=MessageDeletion(
+                    message_id=7,
+                    action="trash",
+                    folder="INBOX",
+                    uid="22",
+                ),
+            ) as deleter,
+        ):
+            response = await self.client.post(
+                "/api/messages/resolve",
+                json={
+                    "id": 7,
+                    "resolution": "copied",
+                    "destinationFolder": "Old Trash",
+                    "operationUpdatedAt": "2026-07-25T00:00:00+00:00",
+                },
+            )
+        payload = await response.json()
+
+        self.assertEqual(response.status, 200)
+        self.assertEqual(payload["data"], {"id": 7, "action": "trash"})
+        resolver.assert_called_once_with(
+            ANY,
+            7,
+            resolution="copied",
+            destination_folder="Old Trash",
+            operation_updated_at="2026-07-25T00:00:00+00:00",
+            db_file=str(self.config.db_file),
+        )
+        deleter.assert_called_once()
+
+    async def test_reports_unknown_copy_result_without_retrying_through_api(self):
+        await self.client.put(
+            "/api/inbox/config",
+            json={
+                "host": "imap.example.com",
+                "port": 993,
+                "username": "person@example.com",
+                "password": "app-password",
+                "folder": "INBOX",
+                "trashFolder": "Deleted Messages",
+                "useSsl": True,
+            },
+        )
+        with patch(
+            "hidemyemail_generator.web.delete_message",
+            side_effect=MessageOperationUnknownError("COPYUID was not returned"),
+        ):
+            response = await self.client.delete(
+                "/api/messages", json={"id": 7, "action": "trash"}
+            )
+        payload = await response.json()
+
+        self.assertEqual(response.status, 409)
+        self.assertEqual(payload["error"]["code"], "message_operation_unknown")
+
+    async def test_reports_concurrent_message_operation_as_conflict(self):
+        await self.client.put(
+            "/api/inbox/config",
+            json={
+                "host": "imap.example.com",
+                "port": 993,
+                "username": "person@example.com",
+                "password": "app-password",
+                "folder": "INBOX",
+                "trashFolder": "Deleted Messages",
+                "useSsl": True,
+            },
+        )
+        with patch(
+            "hidemyemail_generator.web.delete_message",
+            side_effect=MessageOperationInProgressError("Already running"),
+        ):
+            response = await self.client.delete(
+                "/api/messages", json={"id": 7, "action": "permanent"}
+            )
+        payload = await response.json()
+
+        self.assertEqual(response.status, 409)
+        self.assertEqual(payload["error"]["code"], "message_operation_in_progress")
+
+    async def test_reports_different_message_operation_as_distinct_conflict(self):
+        await self.client.put(
+            "/api/inbox/config",
+            json={
+                "host": "imap.example.com",
+                "port": 993,
+                "username": "person@example.com",
+                "password": "app-password",
+                "folder": "INBOX",
+                "trashFolder": "Deleted Messages",
+                "useSsl": True,
+            },
+        )
+        with patch(
+            "hidemyemail_generator.web.delete_message",
+            side_effect=MessageOperationConflictError("Different operation"),
+        ):
+            response = await self.client.delete(
+                "/api/messages", json={"id": 7, "action": "trash"}
+            )
+        payload = await response.json()
+
+        self.assertEqual(response.status, 409)
+        self.assertEqual(payload["error"]["code"], "message_operation_conflict")
+
+    async def test_rejects_invalid_saved_inbox_config_without_echoing_secret(self):
+        secret = "do-not-echo-this-password"
+        self.config.inbox_config_file.write_text(
+            '{"host":"imap.example.com","password":"' + secret,
+            encoding="utf-8",
+        )
+
+        response = await self.client.delete(
+            "/api/messages", json={"id": 7, "action": "permanent"}
+        )
+        payload = await response.json()
+
+        self.assertEqual(response.status, 409)
+        self.assertEqual(payload["error"]["code"], "inbox_invalid")
+        self.assertNotIn(secret, str(payload))
+
+    async def test_overwrites_corrupt_inbox_config_with_complete_values(self):
+        self.config.inbox_config_file.write_text("{broken", encoding="utf-8")
+
+        response = await self.client.put(
+            "/api/inbox/config",
+            json={
+                "host": "imap.example.com",
+                "port": 993,
+                "username": "person@example.com",
+                "password": "replacement-password",
+                "folder": "INBOX",
+                "trashFolder": "Deleted Messages",
+                "useSsl": True,
+            },
+        )
+        loaded = load_config(str(self.config.inbox_config_file))
+
+        self.assertEqual(response.status, 200)
+        self.assertEqual(loaded.username, "person@example.com")
+        self.assertEqual(loaded.password, "replacement-password")
+
+    async def test_masks_password_from_inbox_sync_failure(self):
+        secret = "sync-secret-password"
+        await self.client.put(
+            "/api/inbox/config",
+            json={
+                "host": "imap.example.com",
+                "port": 993,
+                "username": "person@example.com",
+                "password": secret,
+                "folder": "INBOX",
+                "trashFolder": "Deleted Messages",
+                "useSsl": True,
+            },
+        )
+        with patch(
+            "hidemyemail_generator.web.sync_inbox",
+            side_effect=RuntimeError(f"login failed with {secret}"),
+        ):
+            response = await self.client.post("/api/inbox/sync", json={"limit": 100})
+        payload = await response.json()
+
+        self.assertEqual(response.status, 502)
+        self.assertEqual(payload["error"]["code"], "inbox_sync_failed")
+        self.assertNotIn(secret, str(payload))
+
+    async def test_overwrites_corrupt_smtp_config_with_complete_values(self):
+        self.config.smtp_config_file.write_text("{broken", encoding="utf-8")
+
+        response = await self.client.put(
+            "/api/smtp/config",
+            json={
+                "host": "smtp.mail.me.com",
+                "port": 587,
+                "username": "person@icloud.com",
+                "password": "replacement-password",
+                "security": "starttls",
+            },
+        )
+        loaded = load_smtp_config(self.config.smtp_config_file)
+
+        self.assertEqual(response.status, 200)
+        self.assertEqual(loaded.username, "person@icloud.com")
+        self.assertEqual(loaded.password, "replacement-password")
+
+    async def test_smtp_config_response_masks_password_and_account(self):
+        response = await self.client.put(
+            "/api/smtp/config",
+            json={
+                "host": "smtp.mail.me.com",
+                "port": 587,
+                "username": "person@icloud.com",
+                "password": "app-password",
+                "security": "starttls",
+            },
+        )
+        saved = await response.json()
+
+        self.assertEqual(response.status, 200)
+        self.assertTrue(saved["ok"])
+        self.assertNotIn("password", saved["data"])
+        self.assertNotEqual(saved["data"]["account"], "person@icloud.com")
+        self.assertEqual(saved["data"]["security"], "starttls")
+
+        response = await self.client.get("/api/smtp/config")
+        loaded = await response.json()
+        self.assertNotIn("password", loaded["data"])
+        self.assertEqual(loaded["data"]["host"], "smtp.mail.me.com")
+
+        response = await self.client.put(
+            "/api/smtp/config",
+            json={
+                "host": "smtp.mail.me.com",
+                "port": 465,
+                "username": "",
+                "password": "",
+                "security": "ssl",
+            },
+        )
+        self.assertEqual(response.status, 200)
+        persisted = load_smtp_config(self.config.smtp_config_file)
+        self.assertEqual(persisted.username, "person@icloud.com")
+        self.assertEqual(persisted.password, "app-password")
+        self.assertEqual(persisted.security, "ssl")
+
+    async def test_checks_and_sends_with_saved_smtp_config(self):
+        await self.client.put(
+            "/api/smtp/config",
+            json={
+                "host": "smtp.mail.me.com",
+                "port": 587,
+                "username": "person@icloud.com",
+                "password": "app-password",
+                "security": "starttls",
+            },
+        )
+
+        with patch("hidemyemail_generator.web.check_smtp_connection") as checker:
+            response = await self.client.post("/api/smtp/check", json={})
+        self.assertEqual(response.status, 200)
+        checker.assert_called_once()
+
+        with patch(
+            "hidemyemail_generator.web.send_smtp_message",
+            return_value=SmtpDelivery(
+                message_id="<message-id@example.com>",
+                accepted=2,
+                rejected=1,
+                rejected_addresses=("hidden@example.com",),
+            ),
+        ) as sender:
+            response = await self.client.post(
+                "/api/smtp/send",
+                json={
+                    "to": "recipient@example.com",
+                    "cc": "copy@example.com",
+                    "bcc": "hidden@example.com",
+                    "subject": "Status update",
+                    "body": "Delivery complete.",
+                },
+            )
+        payload = await response.json()
+
+        self.assertEqual(response.status, 200)
+        self.assertEqual(payload["data"]["accepted"], 2)
+        self.assertEqual(payload["data"]["rejected"], 1)
+        self.assertEqual(payload["data"]["rejectedAddresses"], ["hidden@example.com"])
+        self.assertEqual(payload["data"]["messageId"], "<message-id@example.com>")
+        sender.assert_called_once()
+
+    async def test_checks_visible_smtp_values_without_saving_them(self):
+        await self.client.put(
+            "/api/smtp/config",
+            json={
+                "host": "smtp.mail.me.com",
+                "port": 587,
+                "username": "person@icloud.com",
+                "password": "old-app-password",
+                "security": "starttls",
+            },
+        )
+
+        with patch("hidemyemail_generator.web.check_smtp_connection") as checker:
+            response = await self.client.post(
+                "/api/smtp/check",
+                json={
+                    "host": "smtp.example.com",
+                    "port": 465,
+                    "username": "other@example.com",
+                    "password": "new-app-password",
+                    "security": "ssl",
+                },
+            )
+
+        self.assertEqual(response.status, 200)
+        checked = checker.call_args.args[0]
+        self.assertEqual(checked.host, "smtp.example.com")
+        self.assertEqual(checked.username, "other@example.com")
+        self.assertEqual(checked.security, "ssl")
+        persisted = load_smtp_config(self.config.smtp_config_file)
+        self.assertEqual(persisted.host, "smtp.mail.me.com")
+        self.assertEqual(persisted.password, "old-app-password")
+
+    async def test_requires_new_password_when_smtp_identity_changes(self):
+        await self.client.put(
+            "/api/smtp/config",
+            json={
+                "host": "smtp.mail.me.com",
+                "port": 587,
+                "username": "person@icloud.com",
+                "password": "apple-app-password",
+                "security": "starttls",
+            },
+        )
+
+        response = await self.client.put(
+            "/api/smtp/config",
+            json={
+                "host": "smtp.example.com",
+                "port": 587,
+                "username": "",
+                "password": "",
+                "security": "starttls",
+            },
+        )
+        payload = await response.json()
+        self.assertEqual(response.status, 400)
+        self.assertEqual(payload["error"]["code"], "missing_field")
+
+        response = await self.client.put(
+            "/api/smtp/config",
+            json={
+                "host": "smtp.mail.me.com",
+                "port": 587,
+                "username": "other@icloud.com",
+                "password": "",
+                "security": "starttls",
+            },
+        )
+        self.assertEqual(response.status, 400)
+
+        persisted = load_smtp_config(self.config.smtp_config_file)
+        self.assertEqual(persisted.host, "smtp.mail.me.com")
+        self.assertEqual(persisted.username, "person@icloud.com")
+        self.assertEqual(persisted.password, "apple-app-password")
+
+    async def test_rejects_smtp_send_without_config(self):
+        response = await self.client.post(
+            "/api/smtp/send",
+            json={"to": "recipient@example.com", "subject": "Hello", "body": "Hi"},
+        )
+        payload = await response.json()
+
+        self.assertEqual(response.status, 409)
+        self.assertEqual(payload["error"]["code"], "smtp_not_configured")
+
+    async def test_rejects_smtp_header_injection(self):
+        await self.client.put(
+            "/api/smtp/config",
+            json={
+                "host": "smtp.mail.me.com",
+                "port": 587,
+                "username": "person@icloud.com",
+                "password": "app-password",
+                "security": "starttls",
+            },
+        )
+
+        response = await self.client.post(
+            "/api/smtp/send",
+            json={
+                "to": "recipient@example.com",
+                "subject": "Hello\r\nBcc: injected@example.com",
+                "body": "Hi",
+            },
+        )
+        payload = await response.json()
+
+        self.assertEqual(response.status, 400)
+        self.assertEqual(payload["error"]["code"], "invalid_header")
+
+    async def test_rejects_invalid_smtp_recipient(self):
+        await self.client.put(
+            "/api/smtp/config",
+            json={
+                "host": "smtp.mail.me.com",
+                "port": 587,
+                "username": "person@icloud.com",
+                "password": "app-password",
+                "security": "starttls",
+            },
+        )
+
+        with patch("hidemyemail_generator.web.send_smtp_message") as sender:
+            response = await self.client.post(
+                "/api/smtp/send",
+                json={"to": "not-an-email", "subject": "Hello", "body": "Hi"},
+            )
+        payload = await response.json()
+
+        self.assertEqual(response.status, 400)
+        self.assertEqual(payload["error"]["code"], "invalid_recipient")
+        sender.assert_not_called()
+
+    async def test_redacts_smtp_password_from_delivery_errors(self):
+        await self.client.put(
+            "/api/smtp/config",
+            json={
+                "host": "smtp.mail.me.com",
+                "port": 587,
+                "username": "person@icloud.com",
+                "password": "private-app-password",
+                "security": "starttls",
+            },
+        )
+
+        with patch(
+            "hidemyemail_generator.web.send_smtp_message",
+            side_effect=RuntimeError("login failed: private-app-password"),
+        ):
+            response = await self.client.post(
+                "/api/smtp/send",
+                json={"to": "recipient@example.com", "subject": "Hello", "body": "Hi"},
+            )
+        payload = await response.json()
+
+        self.assertEqual(response.status, 502)
+        self.assertNotIn("private-app-password", str(payload))
+        self.assertIn("***", payload["error"]["message"])
+
+    async def test_marks_and_lists_address_state(self):
+        conn = connect_db(str(self.config.db_file))
+        try:
+            upsert_address(conn, "alias@icloud.com", label="signup")
+        finally:
+            conn.close()
+
+        response = await self.client.patch(
+            "/api/addresses/state",
+            json={"email": "alias@icloud.com", "state": "used"},
+        )
+        self.assertEqual(response.status, 200)
+
+        response = await self.client.get("/api/addresses?state=used")
+        payload = await response.json()
+        self.assertEqual(payload["data"]["items"][0]["state"], "used")
+
+    async def test_updates_address_label_locally(self):
+        email = "alias@icloud.com"
+        conn = connect_db(str(self.config.db_file))
+        try:
+            upsert_address(conn, email, label="Cloud label", source="icloud")
+        finally:
+            conn.close()
+
+        response = await self.client.patch(
+            "/api/addresses/label",
+            json={"email": email, "label": "Local project"},
+        )
+        payload = await response.json()
+
+        self.assertEqual(response.status, 200)
+        self.assertEqual(payload["data"]["label"], "Local project")
+        response = await self.client.get("/api/addresses")
+        item = (await response.json())["data"]["items"][0]
+        self.assertEqual(item["label"], "Local project")
+
+    async def test_rejects_label_update_for_unknown_address(self):
+        response = await self.client.patch(
+            "/api/addresses/label",
+            json={"email": "missing@icloud.com", "label": "Local project"},
+        )
+        payload = await response.json()
+
+        self.assertEqual(response.status, 404)
+        self.assertEqual(payload["error"]["code"], "address_not_found")
+
+    async def test_updates_address_label_in_icloud_and_clears_local_override(self):
+        email = "alias@icloud.com"
+        self.config.cookie_file.write_text(
+            "X-APPLE-WEBAUTH-USER=test; other=value", encoding="utf-8"
+        )
+        conn = connect_db(str(self.config.db_file))
+        try:
+            upsert_address(conn, email, label="Cloud label", source="icloud")
+        finally:
+            conn.close()
+
+        local_response = await self.client.patch(
+            "/api/addresses/label",
+            json={"email": email, "label": "Local override"},
+        )
+        self.assertEqual(local_response.status, 200)
+
+        FakeHideMyEmail.listed_rows = [
+            {
+                "hme": email,
+                "anonymousId": "anonymous-id",
+                "label": "Cloud label",
+                "note": "Keep this note",
+            }
+        ]
+        FakeHideMyEmail.updated_metadata = []
+        with patch("hidemyemail_generator.web.HideMyEmail", FakeHideMyEmail):
+            response = await self.client.patch(
+                "/api/icloud/addresses/label",
+                json={"email": email, "label": "Synced label", "region": "global"},
+            )
+        payload = await response.json()
+
+        self.assertEqual(response.status, 200)
+        self.assertEqual(payload["data"]["label"], "Synced label")
+        self.assertEqual(payload["data"]["scope"], "icloud")
+        self.assertTrue(payload["data"]["cloudUpdated"])
+        self.assertEqual(
+            FakeHideMyEmail.updated_metadata,
+            [{"anonymousId": "anonymous-id", "label": "Synced label"}],
+        )
+
+        conn = connect_db(str(self.config.db_file))
+        try:
+            upsert_address(
+                conn,
+                email,
+                label="Later cloud label",
+                source="icloud",
+            )
+            row = get_address(conn, email)
+            self.assertIsNotNone(row)
+            self.assertEqual(row["label"], "Later cloud label")
+        finally:
+            conn.close()
+
+    async def test_cloud_label_update_failure_keeps_local_label(self):
+        class FailingMetadataHideMyEmail(FakeHideMyEmail):
+            async def update_email_metadata(
+                self, anonymous_id: str, label: str, note: str | None = None
+            ) -> dict:
+                return {"success": False, "error": 1, "reason": "mutation rejected"}
+
+        email = "alias@icloud.com"
+        self.config.cookie_file.write_text(
+            "X-APPLE-WEBAUTH-USER=test; other=value", encoding="utf-8"
+        )
+        conn = connect_db(str(self.config.db_file))
+        try:
+            upsert_address(conn, email, label="Local label", source="icloud")
+        finally:
+            conn.close()
+        FailingMetadataHideMyEmail.listed_rows = [
+            {"hme": email, "anonymousId": "anonymous-id", "label": "Cloud label"}
+        ]
+
+        with patch(
+            "hidemyemail_generator.web.HideMyEmail", FailingMetadataHideMyEmail
+        ):
+            response = await self.client.patch(
+                "/api/icloud/addresses/label",
+                json={"email": email, "label": "Rejected label", "region": "global"},
+            )
+        payload = await response.json()
+
+        self.assertEqual(response.status, 502)
+        self.assertEqual(payload["error"]["code"], "icloud_label_update_failed")
+        conn = connect_db(str(self.config.db_file))
+        try:
+            self.assertEqual(get_address(conn, email)["label"], "Local label")
+        finally:
+            conn.close()
+
+    async def test_rejects_cloud_label_update_when_alias_is_missing(self):
+        email = "missing-cloud-alias@icloud.com"
+        self.config.cookie_file.write_text(
+            "X-APPLE-WEBAUTH-USER=test; other=value", encoding="utf-8"
+        )
+        conn = connect_db(str(self.config.db_file))
+        try:
+            upsert_address(conn, email, label="Local label", source="icloud")
+        finally:
+            conn.close()
+        FakeHideMyEmail.listed_rows = []
+        FakeHideMyEmail.updated_metadata = []
+
+        with patch("hidemyemail_generator.web.HideMyEmail", FakeHideMyEmail):
+            response = await self.client.patch(
+                "/api/icloud/addresses/label",
+                json={"email": email, "label": "Cloud label", "region": "global"},
+            )
+        payload = await response.json()
+
+        self.assertEqual(response.status, 404)
+        self.assertEqual(payload["error"]["code"], "icloud_address_not_found")
+        self.assertEqual(FakeHideMyEmail.updated_metadata, [])
+
+    async def test_permanently_deletes_inactive_icloud_address(self):
+        email = "inactive@icloud.com"
+        self.config.cookie_file.write_text(
+            "X-APPLE-WEBAUTH-USER=test; other=value", encoding="utf-8"
+        )
+        conn = connect_db(str(self.config.db_file))
+        try:
+            upsert_address(conn, email, state="trash", source="icloud")
+        finally:
+            conn.close()
+        FakeHideMyEmail.listed_rows = [
+            {
+                "hme": email,
+                "anonymousId": "anonymous-inactive",
+                "isActive": False,
+            }
+        ]
+        FakeHideMyEmail.deactivated = []
+        FakeHideMyEmail.deleted = []
+
+        with patch("hidemyemail_generator.web.HideMyEmail", FakeHideMyEmail):
+            response = await self.client.delete(
+                "/api/addresses",
+                json={"email": email, "region": "global"},
+            )
+
+        payload = await response.json()
+        self.assertEqual(response.status, 200)
+        self.assertTrue(payload["data"]["cloudDeleted"])
+        self.assertEqual(FakeHideMyEmail.deactivated, [])
+        self.assertEqual(FakeHideMyEmail.deleted, ["anonymous-inactive"])
+
+        response = await self.client.get("/api/addresses?state=trash")
+        self.assertEqual((await response.json())["data"]["total"], 0)
+
+    async def test_deactivates_active_icloud_address_before_delete(self):
+        email = "active@icloud.com"
+        self.config.cookie_file.write_text(
+            "X-APPLE-WEBAUTH-USER=test; other=value", encoding="utf-8"
+        )
+        conn = connect_db(str(self.config.db_file))
+        try:
+            upsert_address(conn, email, state="trash", source="icloud")
+        finally:
+            conn.close()
+        FakeHideMyEmail.listed_rows = [
+            {"hme": email, "anonymousId": "anonymous-active", "isActive": True}
+        ]
+        FakeHideMyEmail.deactivated = []
+        FakeHideMyEmail.deleted = []
+
+        with patch("hidemyemail_generator.web.HideMyEmail", FakeHideMyEmail):
+            response = await self.client.delete(
+                "/api/addresses",
+                json={"email": email, "region": "global"},
+            )
+
+        payload = await response.json()
+        self.assertEqual(response.status, 200)
+        self.assertTrue(payload["data"]["deactivated"])
+        self.assertEqual(FakeHideMyEmail.deactivated, ["anonymous-active"])
+        self.assertEqual(FakeHideMyEmail.deleted, ["anonymous-active"])
+
+    async def test_rejects_delete_for_non_trashed_address(self):
+        email = "available@icloud.com"
+        conn = connect_db(str(self.config.db_file))
+        try:
+            upsert_address(conn, email, state="unused", source="icloud")
+        finally:
+            conn.close()
+
+        response = await self.client.delete(
+            "/api/addresses",
+            json={"email": email, "region": "global"},
+        )
+        payload = await response.json()
+
+        self.assertEqual(response.status, 409)
+        self.assertEqual(payload["error"]["code"], "address_not_trashed")
+
+    async def test_rejects_cross_origin_mutation(self):
+        response = await self.client.patch(
+            "/api/addresses/state",
+            json={"email": "alias@icloud.com", "state": "used"},
+            headers={"Origin": "https://malicious.example"},
+        )
+        payload = await response.json()
+
+        self.assertEqual(response.status, 403)
+        self.assertFalse(payload["ok"])
+
+    async def test_rejects_untrusted_host_header(self):
+        response = await self.client.get(
+            "/api/status", headers={"Host": "rebinding.example"}
+        )
+        payload = await response.json()
+
+        self.assertEqual(response.status, 421)
+        self.assertEqual(payload["error"]["code"], "invalid_host")
+
+    async def test_saves_cookie_without_echoing_secret(self):
+        secret = "X-APPLE-WEBAUTH-USER=test-user; session=private-value"
+        response = await self.client.put(
+            "/api/cookie",
+            json={"content": f"Cookie: {secret}", "region": "global"},
+        )
+        payload = await response.json()
+
+        self.assertEqual(response.status, 200)
+        self.assertTrue(payload["data"]["configured"])
+        self.assertNotIn(secret, str(payload))
+        saved = self.config.cookie_file.read_text(encoding="utf-8")
+        self.assertIn("HIDEMYEMAIL_COOKIE_BASE64=", saved)
+        self.assertNotIn(secret, saved)
+
+    async def test_generates_and_persists_addresses(self):
+        FakeHideMyEmail.generated = 0
+        self.config.cookie_file.write_text(
+            "X-APPLE-WEBAUTH-USER=test; other=value", encoding="utf-8"
+        )
+
+        with patch("hidemyemail_generator.web.HideMyEmail", FakeHideMyEmail):
+            response = await self.client.post(
+                "/api/generate",
+                json={"label": "checkout", "count": 2, "region": "global"},
+            )
+
+        payload = await response.json()
+        self.assertEqual(response.status, 200)
+        self.assertEqual(len(payload["data"]["emails"]), 2)
+
+        response = await self.client.get("/api/addresses?state=unused")
+        addresses = (await response.json())["data"]["items"]
+        self.assertEqual(len(addresses), 2)
+        self.assertTrue(all(row["label"] == "checkout" for row in addresses))
+
+    async def test_exports_csv_and_serves_only_known_files(self):
+        response = await self.client.post("/api/export", json={})
+        payload = await response.json()
+
+        self.assertEqual(response.status, 200)
+        self.assertEqual(
+            {item["name"] for item in payload["data"]["files"]},
+            {"addresses", "messages"},
+        )
+
+        response = await self.client.get("/api/exports/addresses.csv")
+        self.assertEqual(response.status, 200)
+        self.assertIn("text/csv", response.headers["Content-Type"])
+
+        response = await self.client.get("/api/exports/secrets.txt")
+        self.assertEqual(response.status, 404)
+
+
+class WebCliTests(unittest.TestCase):
+    def test_uses_8665_as_the_default_port(self):
+        port_option = next(param for param in web_main.params if param.name == "port")
+
+        self.assertEqual(port_option.default, 8665)
+
+    def test_rejects_non_loopback_host(self):
+        result = CliRunner().invoke(
+            web_main,
+            ["--host", "0.0.0.0", "--no-open-browser"],
+        )
+
+        self.assertEqual(result.exit_code, 2)
+        self.assertIn("Invalid value for '--host'", result.output)
+
+
+if __name__ == "__main__":
+    unittest.main()

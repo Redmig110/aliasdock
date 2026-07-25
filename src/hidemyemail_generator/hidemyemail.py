@@ -129,3 +129,44 @@ class HideMyEmail:
         return await self._request_json(
             "GET", f"{self.base_url_v2}/list", params=self.params
         )
+
+    async def deactivate_email(self, anonymous_id: str) -> dict:
+        """Stop forwarding for a Hide My Email address."""
+        return await self._request_json(
+            "POST",
+            f"{self.base_url_v1}/deactivate",
+            params=self.params,
+            json={"anonymousId": anonymous_id},
+        )
+
+    async def reactivate_email(self, anonymous_id: str) -> dict:
+        """Resume forwarding for a Hide My Email address."""
+        return await self._request_json(
+            "POST",
+            f"{self.base_url_v1}/reactivate",
+            params=self.params,
+            json={"anonymousId": anonymous_id},
+        )
+
+    async def delete_email(self, anonymous_id: str) -> dict:
+        """Permanently delete an inactive Hide My Email address."""
+        return await self._request_json(
+            "POST",
+            f"{self.base_url_v1}/delete",
+            params=self.params,
+            json={"anonymousId": anonymous_id},
+        )
+
+    async def update_email_metadata(
+        self, anonymous_id: str, label: str, note: str | None = None
+    ) -> dict:
+        """Update the label and optional note for a Hide My Email address."""
+        payload = {"anonymousId": anonymous_id, "label": label}
+        if note is not None:
+            payload["note"] = note
+        return await self._request_json(
+            "POST",
+            f"{self.base_url_v1}/updateMetaData",
+            params=self.params,
+            json=payload,
+        )

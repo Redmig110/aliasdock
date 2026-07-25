@@ -1,0 +1,1549 @@
+import asyncio
+import datetime
+import json
+import logging
+import re
+import threading
+import webbrowser
+from dataclasses import dataclass
+from email.utils import getaddresses
+from pathlib import Path
+from typing import Any
+
+import click
+from aiohttp import web
+
+from hidemyemail_generator.hidemyemail import HideMyEmail
+from hidemyemail_generator.inbox import (
+    ADDRESS_STATES,
+    MESSAGE_DELETE_ACTIONS,
+    MESSAGE_OPERATION_RESOLUTIONS,
+    ImapCapabilityError,
+    InboxConfig,
+    MessageDeletion,
+    MessageNotFoundError,
+    MessageOperationConflictError,
+    MessageOperationInProgressError,
+    MessageOperationUnknownError,
+    StaleMessageReferenceError,
+    connect_db,
+    delete_message,
+    delete_address,
+    export_csv_files,
+    get_address,
+    get_message_detail,
+    list_addresses,
+    list_messages,
+    load_config,
+    mark_address,
+    mask_account,
+    resolve_message_operation,
+    save_config,
+    sync_inbox,
+    update_address_label,
+    upsert_address,
+)
+from hidemyemail_generator.main import (
+    DEFAULT_HME_NOTE,
+    _capture_cookie,
+    fetch_account_info,
+    load_cookie_context,
+    parse_cookie_context,
+    write_captured_cookie,
+)
+from hidemyemail_generator.inbox_push import InboxPushService, InboxPushSyncError
+from hidemyemail_generator.outbox import (
+    SMTP_SECURITY_MODES,
+    SmtpConfig,
+    check_smtp_connection,
+    load_smtp_config,
+    save_smtp_config,
+    send_smtp_message,
+)
+from hidemyemail_generator.security import secure_private_file
+
+
+LOGGER = logging.getLogger(__name__)
+STATIC_DIR = Path(__file__).with_name("web_assets")
+MAX_GENERATION_COUNT = 50
+MAX_LIST_LIMIT = 500
+MAX_SMTP_RECIPIENTS = 50
+MAX_SMTP_BODY_LENGTH = 1_000_000
+VALID_REGIONS = {"global", "china"}
+SMTP_ADDRESS_RE = re.compile(r"^[^@\s,<>]+@[^@\s,<>]+\.[^@\s,<>]+$")
+
+
+@dataclass(frozen=True)
+class WebConfig:
+    data_dir: Path
+    cookie_file: Path
+    output_file: Path
+    db_file: Path
+    inbox_config_file: Path
+    smtp_config_file: Path
+    export_dir: Path
+    region: str = "global"
+
+    @classmethod
+    def from_data_dir(cls, data_dir: Path | str, region: str = "global"):
+        resolved = Path(data_dir).expanduser().resolve()
+        resolved.mkdir(parents=True, exist_ok=True)
+        return cls(
+            data_dir=resolved,
+            cookie_file=resolved / "cookies.txt",
+            output_file=resolved / "emails.txt",
+            db_file=resolved / "hidemyemail.db",
+            inbox_config_file=resolved / "inbox_config.json",
+            smtp_config_file=resolved / "smtp_config.json",
+            export_dir=resolved / "exports",
+            region=_validate_region(region),
+        )
+
+
+class ApiError(Exception):
+    def __init__(self, status: int, message: str, code: str = "request_failed"):
+        super().__init__(message)
+        self.status = status
+        self.message = message
+        self.code = code
+
+
+CONFIG_KEY = web.AppKey("config", WebConfig)
+ALLOWED_HOSTS_KEY = web.AppKey("allowed_hosts", frozenset[str])
+
+
+class InboxEventBroker:
+    def __init__(self, *, enabled: bool) -> None:
+        self._subscribers: set[asyncio.Queue[dict[str, object]]] = set()
+        self._status: dict[str, object] = {
+            "type": "inbox_status",
+            "status": "starting" if enabled else "disabled",
+            "connected": False,
+            "at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+        }
+
+    def publish(self, event: dict[str, object]) -> None:
+        if event.get("type") == "inbox_status":
+            self._status.update(event)
+            if event.get("status") in {
+                "starting",
+                "connecting",
+                "connected",
+                "unconfigured",
+            }:
+                self._status.pop("lastError", None)
+                self._status.pop("retryIn", None)
+        elif event.get("type") == "inbox_updated":
+            self._status["lastSyncAt"] = event.get("at")
+
+        for queue in tuple(self._subscribers):
+            if queue.full():
+                try:
+                    queue.get_nowait()
+                except asyncio.QueueEmpty:
+                    pass
+            queue.put_nowait(dict(event))
+
+    def snapshot(self) -> dict[str, object]:
+        return dict(self._status)
+
+    def subscribe(self) -> asyncio.Queue[dict[str, object]]:
+        queue: asyncio.Queue[dict[str, object]] = asyncio.Queue(maxsize=16)
+        self._subscribers.add(queue)
+        return queue
+
+    def unsubscribe(self, queue: asyncio.Queue[dict[str, object]]) -> None:
+        self._subscribers.discard(queue)
+
+
+INBOX_EVENT_BROKER_KEY = web.AppKey("inbox_event_broker", InboxEventBroker)
+INBOX_PUSH_SERVICE_KEY = web.AppKey("inbox_push_service", InboxPushService | None)
+
+
+def _validate_region(value: Any) -> str:
+    region = str(value or "").strip().lower()
+    if region not in VALID_REGIONS:
+        raise ValueError("Region must be global or china")
+    return region
+
+
+def _json_ok(data: Any = None, status: int = 200) -> web.Response:
+    return web.json_response({"ok": True, "data": data}, status=status)
+
+
+def _json_error(status: int, message: str, code: str) -> web.Response:
+    return web.json_response(
+        {"ok": False, "error": {"message": message, "code": code}},
+        status=status,
+    )
+
+
+def _set_security_headers(response: web.StreamResponse) -> web.StreamResponse:
+    response.headers["Content-Security-Policy"] = (
+        "default-src 'self'; script-src 'self'; style-src 'self'; "
+        "img-src 'self' data:; connect-src 'self'; font-src 'self'; "
+        "base-uri 'none'; frame-ancestors 'none'; form-action 'self'"
+    )
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    response.headers["Referrer-Policy"] = "no-referrer"
+    response.headers["Permissions-Policy"] = (
+        "camera=(), microphone=(), geolocation=(), payment=()"
+    )
+    return response
+
+
+@web.middleware
+async def security_headers_middleware(request: web.Request, handler):
+    response = await handler(request)
+    return _set_security_headers(response)
+
+
+@web.middleware
+async def api_error_middleware(request: web.Request, handler):
+    try:
+        return await handler(request)
+    except ApiError as exc:
+        return _json_error(exc.status, exc.message, exc.code)
+    except web.HTTPException as exc:
+        if request.path.startswith("/api/"):
+            return _json_error(exc.status, exc.reason, "http_error")
+        raise
+    except (ValueError, TypeError) as exc:
+        return _json_error(400, str(exc), "invalid_request")
+    except Exception:
+        LOGGER.exception("Unhandled web request failure")
+        return _json_error(
+            500, "Local service failed to process the request", "internal_error"
+        )
+
+
+@web.middleware
+async def same_origin_middleware(request: web.Request, handler):
+    if request.method in {"POST", "PUT", "PATCH", "DELETE"}:
+        origin = request.headers.get("Origin")
+        expected = f"{request.scheme}://{request.host}"
+        if origin and origin != expected:
+            raise ApiError(403, "Cross-origin mutation rejected", "invalid_origin")
+    return await handler(request)
+
+
+def _host_without_port(value: str) -> str:
+    normalized = value.strip().lower().rstrip(".")
+    if normalized.startswith("[") and "]" in normalized:
+        return normalized[1 : normalized.index("]")]
+    if normalized.count(":") == 1:
+        return normalized.rsplit(":", 1)[0]
+    return normalized
+
+
+@web.middleware
+async def trusted_host_middleware(request: web.Request, handler):
+    hostname = _host_without_port(request.host)
+    if hostname not in request.app[ALLOWED_HOSTS_KEY]:
+        raise ApiError(421, "Untrusted Host header", "invalid_host")
+    return await handler(request)
+
+
+async def _read_json(request: web.Request) -> dict[str, Any]:
+    if request.content_type != "application/json":
+        raise ApiError(
+            415, "Content-Type must be application/json", "invalid_content_type"
+        )
+    try:
+        payload = await request.json()
+    except Exception as exc:
+        raise ApiError(400, "Request body must be valid JSON", "invalid_json") from exc
+    if not isinstance(payload, dict):
+        raise ApiError(400, "Request body must be a JSON object", "invalid_json")
+    return payload
+
+
+def _required_text(
+    payload: dict[str, Any], key: str, *, label: str, max_length: int = 1024
+) -> str:
+    value = str(payload.get(key) or "").strip()
+    if not value:
+        raise ApiError(400, f"{label} is required", "missing_field")
+    if len(value) > max_length:
+        raise ApiError(400, f"{label} is too long", "invalid_field")
+    return value
+
+
+def _bounded_int(
+    value: Any, *, label: str, minimum: int, maximum: int, default: int
+) -> int:
+    if value in (None, ""):
+        return default
+    try:
+        result = int(value)
+    except (TypeError, ValueError) as exc:
+        raise ApiError(400, f"{label} must be an integer", "invalid_field") from exc
+    if not minimum <= result <= maximum:
+        raise ApiError(
+            400,
+            f"{label} must be between {minimum} and {maximum}",
+            "invalid_field",
+        )
+    return result
+
+
+def _optional_text(
+    payload: dict[str, Any], key: str, *, label: str, max_length: int
+) -> str:
+    value = payload.get(key, "")
+    if value is None:
+        return ""
+    if not isinstance(value, str):
+        raise ApiError(400, f"{label} must be text", "invalid_field")
+    value = value.strip()
+    if len(value) > max_length:
+        raise ApiError(400, f"{label} is too long", "invalid_field")
+    return value
+
+
+def _recipient_addresses(
+    value: Any, *, label: str, required: bool = False
+) -> list[str]:
+    if value in (None, "", []):
+        if required:
+            raise ApiError(400, f"{label} is required", "missing_field")
+        return []
+    if isinstance(value, str):
+        values = [value]
+    elif isinstance(value, list) and all(isinstance(item, str) for item in value):
+        values = value
+    else:
+        raise ApiError(400, f"{label} must be text or a list", "invalid_field")
+
+    parsed = getaddresses(values)
+    addresses: list[str] = []
+    seen: set[str] = set()
+    for _, address in parsed:
+        normalized = address.strip()
+        if not SMTP_ADDRESS_RE.fullmatch(normalized):
+            raise ApiError(
+                400, f"{label} contains an invalid email address", "invalid_recipient"
+            )
+        key = normalized.casefold()
+        if key not in seen:
+            seen.add(key)
+            addresses.append(normalized)
+    if required and not addresses:
+        raise ApiError(400, f"{label} is required", "missing_field")
+    return addresses
+
+
+def _region_from(payload: dict[str, Any], config: WebConfig) -> str:
+    try:
+        return _validate_region(payload.get("region", config.region))
+    except ValueError as exc:
+        raise ApiError(400, str(exc), "invalid_region") from exc
+
+
+def _cookie_status(config: WebConfig, region: str) -> dict[str, Any]:
+    if not config.cookie_file.exists():
+        return {"configured": False, "authorized": False, "updatedAt": None}
+    try:
+        cookie, _ = load_cookie_context(str(config.cookie_file), region)
+    except (OSError, UnicodeError, ValueError):
+        cookie = ""
+    updated_at = datetime.datetime.fromtimestamp(
+        config.cookie_file.stat().st_mtime, tz=datetime.timezone.utc
+    ).isoformat()
+    return {
+        "configured": bool(cookie),
+        "authorized": "X-APPLE-WEBAUTH-USER" in cookie,
+        "updatedAt": updated_at,
+    }
+
+
+def _inbox_config_summary(config: WebConfig) -> dict[str, Any]:
+    if not config.inbox_config_file.exists():
+        return {"configured": False}
+    try:
+        inbox_config = load_config(str(config.inbox_config_file))
+    except (OSError, KeyError, TypeError, UnicodeError, ValueError):
+        return {"configured": False, "invalid": True}
+    return {
+        "configured": True,
+        "host": inbox_config.host,
+        "port": inbox_config.port,
+        "account": mask_account(inbox_config.username),
+        "folder": inbox_config.folder,
+        "trashFolder": inbox_config.trash_folder,
+        "useSsl": inbox_config.use_ssl,
+    }
+
+
+def _smtp_config_summary(config: WebConfig) -> dict[str, Any]:
+    if not config.smtp_config_file.exists():
+        return {"configured": False}
+    try:
+        smtp_config = load_smtp_config(config.smtp_config_file)
+    except (OSError, KeyError, TypeError, UnicodeError, ValueError):
+        return {"configured": False, "invalid": True}
+    return {
+        "configured": True,
+        "host": smtp_config.host,
+        "port": smtp_config.port,
+        "account": mask_account(smtp_config.username),
+        "security": smtp_config.security,
+    }
+
+
+def _status_snapshot(config: WebConfig) -> dict[str, Any]:
+    conn = connect_db(str(config.db_file))
+    try:
+        state_counts = {state: 0 for state in ADDRESS_STATES}
+        for row in conn.execute(
+            "SELECT state, COUNT(*) AS count FROM addresses GROUP BY state"
+        ).fetchall():
+            state_counts[row["state"]] = row["count"]
+        counts = {
+            "addresses": sum(state_counts.values()),
+            **state_counts,
+            "messages": conn.execute("SELECT COUNT(*) FROM messages").fetchone()[0],
+            "codes": conn.execute(
+                "SELECT COUNT(*) FROM messages WHERE code IS NOT NULL AND code != ''"
+            ).fetchone()[0],
+        }
+    finally:
+        conn.close()
+    return {
+        "region": config.region,
+        "cookie": _cookie_status(config, config.region),
+        "inbox": _inbox_config_summary(config),
+        "smtp": _smtp_config_summary(config),
+        "counts": counts,
+    }
+
+
+def _ensure_db(config: WebConfig) -> None:
+    conn = connect_db(str(config.db_file))
+    conn.close()
+
+
+async def handle_index(request: web.Request) -> web.StreamResponse:
+    response = web.FileResponse(STATIC_DIR / "index.html")
+    response.headers["Cache-Control"] = "no-cache"
+    return response
+
+
+async def handle_health(request: web.Request) -> web.Response:
+    return _json_ok({"status": "ready"})
+
+
+async def handle_status(request: web.Request) -> web.Response:
+    config = request.app[CONFIG_KEY]
+    snapshot = await asyncio.to_thread(_status_snapshot, config)
+    snapshot["inboxPush"] = request.app[INBOX_EVENT_BROKER_KEY].snapshot()
+    return _json_ok(snapshot)
+
+
+def _sse_frame(event: dict[str, object]) -> bytes:
+    event_name = str(event.get("type") or "message")
+    payload = json.dumps(event, ensure_ascii=True, separators=(",", ":"))
+    return f"event: {event_name}\ndata: {payload}\n\n".encode("utf-8")
+
+
+async def handle_events(request: web.Request) -> web.StreamResponse:
+    broker = request.app[INBOX_EVENT_BROKER_KEY]
+    queue = broker.subscribe()
+    try:
+        response = web.StreamResponse(
+            status=200,
+            headers={
+                "Content-Type": "text/event-stream; charset=utf-8",
+                "Cache-Control": "no-cache, no-store",
+                "Connection": "keep-alive",
+                "X-Accel-Buffering": "no",
+            },
+        )
+        _set_security_headers(response)
+        await response.prepare(request)
+        await response.write(b"retry: 3000\n\n")
+        await response.write(_sse_frame(broker.snapshot()))
+        while True:
+            try:
+                event = await asyncio.wait_for(queue.get(), timeout=15.0)
+            except TimeoutError:
+                await response.write(b": keepalive\n\n")
+                continue
+            await response.write(_sse_frame(event))
+    except (ConnectionResetError, BrokenPipeError):
+        pass
+    finally:
+        broker.unsubscribe(queue)
+    return response
+
+
+def _read_addresses(config: WebConfig, state: str | None, limit: int) -> list[dict]:
+    conn = connect_db(str(config.db_file))
+    try:
+        return [dict(row) for row in list_addresses(conn, state=state, limit=limit)]
+    finally:
+        conn.close()
+
+
+async def handle_addresses(request: web.Request) -> web.Response:
+    state = request.query.get("state") or None
+    if state and state not in ADDRESS_STATES:
+        raise ApiError(400, "Unsupported address state", "invalid_state")
+    limit = _bounded_int(
+        request.query.get("limit"),
+        label="Limit",
+        minimum=1,
+        maximum=MAX_LIST_LIMIT,
+        default=200,
+    )
+    items = await asyncio.to_thread(
+        _read_addresses, request.app[CONFIG_KEY], state, limit
+    )
+    return _json_ok({"items": items, "total": len(items)})
+
+
+def _mark_address(config: WebConfig, email: str, state: str) -> None:
+    conn = connect_db(str(config.db_file))
+    try:
+        mark_address(conn, email, state)
+    finally:
+        conn.close()
+
+
+async def handle_address_state(request: web.Request) -> web.Response:
+    payload = await _read_json(request)
+    email = _required_text(payload, "email", label="Email", max_length=320)
+    if "@" not in email:
+        raise ApiError(400, "Email is invalid", "invalid_email")
+    state = _required_text(payload, "state", label="State", max_length=16)
+    if state not in ADDRESS_STATES:
+        raise ApiError(400, "Unsupported address state", "invalid_state")
+    await asyncio.to_thread(_mark_address, request.app[CONFIG_KEY], email, state)
+    return _json_ok({"email": email, "state": state})
+
+
+def _update_local_address_label(
+    config: WebConfig,
+    email: str,
+    label: str,
+    *,
+    locally_overridden: bool = True,
+) -> dict | None:
+    conn = connect_db(str(config.db_file))
+    try:
+        if not update_address_label(
+            conn,
+            email,
+            label,
+            locally_overridden=locally_overridden,
+        ):
+            return None
+        row = get_address(conn, email)
+        return dict(row) if row else None
+    finally:
+        conn.close()
+
+
+async def handle_address_label(request: web.Request) -> web.Response:
+    payload = await _read_json(request)
+    email = _required_text(payload, "email", label="Email", max_length=320)
+    if "@" not in email:
+        raise ApiError(400, "Email is invalid", "invalid_email")
+    if "label" not in payload:
+        raise ApiError(400, "Label is required", "missing_field")
+    label = _optional_text(payload, "label", label="Label", max_length=160)
+    row = await asyncio.to_thread(
+        _update_local_address_label,
+        request.app[CONFIG_KEY],
+        email,
+        label,
+    )
+    if not row:
+        raise ApiError(404, "Address was not found", "address_not_found")
+    return _json_ok(row)
+
+
+async def handle_icloud_address_label(request: web.Request) -> web.Response:
+    payload = await _read_json(request)
+    config = request.app[CONFIG_KEY]
+    email = _required_text(payload, "email", label="Email", max_length=320)
+    if "@" not in email:
+        raise ApiError(400, "Email is invalid", "invalid_email")
+    label = _required_text(payload, "label", label="Label", max_length=160)
+    region = _region_from(payload, config)
+
+    local = await asyncio.to_thread(_read_address, config, email)
+    if not local:
+        raise ApiError(404, "Address was not found", "address_not_found")
+    if not config.cookie_file.exists():
+        raise ApiError(409, "Configure the iCloud cookie first", "cookie_missing")
+    cookie, maildomain_host = load_cookie_context(str(config.cookie_file), region)
+    if not cookie:
+        raise ApiError(409, "The saved iCloud cookie is empty", "cookie_missing")
+
+    async with HideMyEmail(
+        cookies=cookie, region=region, maildomain_host=maildomain_host
+    ) as hme:
+        listed = await hme.list_email()
+        error = _icloud_error(listed, "find the iCloud address")
+        if error:
+            raise ApiError(502, error, "icloud_label_update_failed")
+        rows = listed.get("result", {}).get("hmeEmails", [])
+        cloud_row = next((row for row in rows if row.get("hme") == email), None)
+        if not cloud_row:
+            raise ApiError(
+                404,
+                "Address was not found in iCloud",
+                "icloud_address_not_found",
+            )
+        anonymous_id = cloud_row.get("anonymousId")
+        if not anonymous_id:
+            raise ApiError(
+                502,
+                "iCloud did not return an address identifier",
+                "icloud_label_update_failed",
+            )
+
+        updated = await hme.update_email_metadata(anonymous_id, label)
+        error = _icloud_error(updated, f"update the label for {email}")
+        if error:
+            raise ApiError(502, error, "icloud_label_update_failed")
+
+        verified = await hme.list_email()
+        error = _icloud_error(verified, "verify the iCloud label update")
+        if error:
+            raise ApiError(502, error, "icloud_label_verification_failed")
+        verified_rows = verified.get("result", {}).get("hmeEmails", [])
+        verified_row = next(
+            (row for row in verified_rows if row.get("hme") == email), None
+        )
+        if not verified_row or verified_row.get("label") != label:
+            raise ApiError(
+                502,
+                "iCloud did not confirm the updated label",
+                "icloud_label_verification_failed",
+            )
+
+    row = await asyncio.to_thread(
+        _update_local_address_label,
+        config,
+        email,
+        label,
+        locally_overridden=False,
+    )
+    if not row:
+        raise ApiError(404, "Address was not found", "address_not_found")
+    return _json_ok(row | {"scope": "icloud", "cloudUpdated": True})
+
+
+def _read_address(config: WebConfig, email: str) -> dict | None:
+    conn = connect_db(str(config.db_file))
+    try:
+        row = get_address(conn, email)
+        return dict(row) if row else None
+    finally:
+        conn.close()
+
+
+def _delete_local_address(config: WebConfig, email: str) -> bool:
+    conn = connect_db(str(config.db_file))
+    try:
+        return delete_address(conn, email)
+    finally:
+        conn.close()
+
+
+async def handle_address_delete(request: web.Request) -> web.Response:
+    payload = await _read_json(request)
+    config = request.app[CONFIG_KEY]
+    email = _required_text(payload, "email", label="Email", max_length=320)
+    if "@" not in email:
+        raise ApiError(400, "Email is invalid", "invalid_email")
+    region = _region_from(payload, config)
+
+    local = await asyncio.to_thread(_read_address, config, email)
+    if not local:
+        raise ApiError(404, "Address was not found", "address_not_found")
+    if local["state"] != "trash":
+        raise ApiError(
+            409, "Only trashed addresses can be deleted", "address_not_trashed"
+        )
+
+    cloud_source = local["source"] in {"icloud", "generated"}
+    cloud_deleted = False
+    deactivated = False
+    if cloud_source:
+        if not config.cookie_file.exists():
+            raise ApiError(409, "Configure the iCloud cookie first", "cookie_missing")
+        cookie, maildomain_host = load_cookie_context(str(config.cookie_file), region)
+        if not cookie:
+            raise ApiError(409, "The saved iCloud cookie is empty", "cookie_missing")
+
+        async with HideMyEmail(
+            cookies=cookie, region=region, maildomain_host=maildomain_host
+        ) as hme:
+            listed = await hme.list_email()
+            error = _icloud_error(listed, "find the iCloud address")
+            if error:
+                raise ApiError(502, error, "icloud_delete_failed")
+            rows = listed.get("result", {}).get("hmeEmails", [])
+            cloud_row = next((row for row in rows if row.get("hme") == email), None)
+            if cloud_row:
+                anonymous_id = cloud_row.get("anonymousId")
+                if not anonymous_id:
+                    raise ApiError(
+                        502,
+                        "iCloud did not return an address identifier",
+                        "icloud_delete_failed",
+                    )
+                if cloud_row.get("isActive"):
+                    result = await hme.deactivate_email(anonymous_id)
+                    error = _icloud_error(result, f"deactivate {email}")
+                    if error:
+                        raise ApiError(502, error, "icloud_delete_failed")
+                    deactivated = True
+                result = await hme.delete_email(anonymous_id)
+                error = _icloud_error(result, f"delete {email}")
+                if error:
+                    raise ApiError(502, error, "icloud_delete_failed")
+                cloud_deleted = True
+
+    deleted = await asyncio.to_thread(_delete_local_address, config, email)
+    if not deleted:
+        raise ApiError(404, "Address was not found", "address_not_found")
+    return _json_ok(
+        {
+            "email": email,
+            "scope": "icloud" if cloud_source else "local",
+            "cloudDeleted": cloud_deleted,
+            "deactivated": deactivated,
+        }
+    )
+
+
+def _read_messages(
+    config: WebConfig, only_codes: bool, limit: int, query: str
+) -> list[dict]:
+    conn = connect_db(str(config.db_file))
+    try:
+        return [
+            dict(row)
+            for row in list_messages(
+                conn, only_codes=only_codes, limit=limit, query=query
+            )
+        ]
+    finally:
+        conn.close()
+
+
+async def handle_messages(request: web.Request) -> web.Response:
+    only_codes = request.query.get("codes", "false").lower() in {"1", "true", "yes"}
+    query = str(request.query.get("q") or "").strip()
+    if len(query) > 200:
+        raise ApiError(400, "Message search is too long", "invalid_field")
+    limit = _bounded_int(
+        request.query.get("limit"),
+        label="Limit",
+        minimum=1,
+        maximum=MAX_LIST_LIMIT,
+        default=100,
+    )
+    items = await asyncio.to_thread(
+        _read_messages, request.app[CONFIG_KEY], only_codes, limit, query
+    )
+    return _json_ok({"items": items, "total": len(items)})
+
+
+def _read_message_detail(config: WebConfig, message_id: int) -> dict | None:
+    conn = connect_db(str(config.db_file))
+    try:
+        row = get_message_detail(conn, message_id)
+        if row is None:
+            return None
+        item = dict(row)
+        body_text = item.pop("body_text")
+        body_preview = item.pop("body_preview") or ""
+        item["body"] = body_text if body_text is not None else body_preview
+        item["body_complete"] = body_text is not None
+        return item
+    finally:
+        conn.close()
+
+
+async def handle_message_detail(request: web.Request) -> web.Response:
+    message_id = _bounded_int(
+        request.match_info.get("message_id"),
+        label="Message id",
+        minimum=1,
+        maximum=9_223_372_036_854_775_807,
+        default=1,
+    )
+    item = await asyncio.to_thread(
+        _read_message_detail,
+        request.app[CONFIG_KEY],
+        message_id,
+    )
+    if item is None:
+        raise ApiError(404, "Message was not found", "message_not_found")
+    return _json_ok(item)
+
+
+def _icloud_error(result: dict | None, action: str) -> str | None:
+    if result and result.get("success"):
+        return None
+    if not result:
+        return f"iCloud returned no data while trying to {action}"
+    error = result.get("error")
+    if isinstance(error, dict):
+        reason = error.get("errorMessage") or error.get("message") or str(error)
+    else:
+        reason = result.get("reason") or error or "Unknown error"
+    return f"Could not {action}: {reason}"
+
+
+async def _generate_one(
+    hme: HideMyEmail, semaphore: asyncio.Semaphore, label: str
+) -> tuple[str | None, str | None]:
+    async with semaphore:
+        generated = await hme.generate_email()
+        error = _icloud_error(generated, "generate an address")
+        if error:
+            return None, error
+        email = generated.get("result", {}).get("hme")
+        if not email:
+            return None, "iCloud response did not include an address"
+        reserved = await hme.reserve_email(email, label, DEFAULT_HME_NOTE)
+        error = _icloud_error(reserved, f"reserve {email}")
+        return (None, error) if error else (email, None)
+
+
+def _persist_generated(config: WebConfig, emails: list[str], label: str) -> None:
+    conn = connect_db(str(config.db_file))
+    try:
+        for email in emails:
+            upsert_address(
+                conn,
+                email,
+                label=label,
+                state="unused",
+                source="generated",
+                note="Generated by hidemyemail web",
+            )
+    finally:
+        conn.close()
+    with config.output_file.open("a", encoding="utf-8") as output:
+        output.write("\n".join(emails) + "\n")
+    secure_private_file(config.output_file)
+
+
+async def handle_generate(request: web.Request) -> web.Response:
+    payload = await _read_json(request)
+    config = request.app[CONFIG_KEY]
+    label = _required_text(payload, "label", label="Label", max_length=160)
+    count = _bounded_int(
+        payload.get("count"),
+        label="Count",
+        minimum=1,
+        maximum=MAX_GENERATION_COUNT,
+        default=1,
+    )
+    region = _region_from(payload, config)
+    if not config.cookie_file.exists():
+        raise ApiError(409, "Configure the iCloud cookie first", "cookie_missing")
+    cookie, maildomain_host = load_cookie_context(str(config.cookie_file), region)
+    if not cookie:
+        raise ApiError(409, "The saved iCloud cookie is empty", "cookie_missing")
+
+    semaphore = asyncio.Semaphore(10)
+    async with HideMyEmail(
+        cookies=cookie, region=region, maildomain_host=maildomain_host
+    ) as hme:
+        results = await asyncio.gather(
+            *(_generate_one(hme, semaphore, label) for _ in range(count))
+        )
+
+    emails = [email for email, _ in results if email]
+    failures = [error for _, error in results if error]
+    if not emails:
+        raise ApiError(
+            502,
+            failures[0] if failures else "iCloud did not generate any addresses",
+            "icloud_generation_failed",
+        )
+    await asyncio.to_thread(_persist_generated, config, emails, label)
+    return _json_ok(
+        {
+            "emails": emails,
+            "requested": count,
+            "generated": len(emails),
+            "failures": failures,
+        }
+    )
+
+
+def _persist_icloud_addresses(config: WebConfig, rows: list[dict]) -> int:
+    conn = connect_db(str(config.db_file))
+    try:
+        count = 0
+        for row in rows:
+            email = row.get("hme")
+            if not email:
+                continue
+            upsert_address(
+                conn,
+                email,
+                label=row.get("label") or "",
+                state="unused" if row.get("isActive") else "trash",
+                source="icloud",
+                note=f"iCloud active={row.get('isActive')}",
+            )
+            count += 1
+        return count
+    finally:
+        conn.close()
+
+
+async def handle_icloud_sync(request: web.Request) -> web.Response:
+    payload = await _read_json(request)
+    config = request.app[CONFIG_KEY]
+    region = _region_from(payload, config)
+    if not config.cookie_file.exists():
+        raise ApiError(409, "Configure the iCloud cookie first", "cookie_missing")
+    cookie, maildomain_host = load_cookie_context(str(config.cookie_file), region)
+    if not cookie:
+        raise ApiError(409, "The saved iCloud cookie is empty", "cookie_missing")
+    async with HideMyEmail(
+        cookies=cookie, region=region, maildomain_host=maildomain_host
+    ) as hme:
+        result = await hme.list_email()
+    error = _icloud_error(result, "list iCloud addresses")
+    if error:
+        raise ApiError(502, error, "icloud_sync_failed")
+    rows = result.get("result", {}).get("hmeEmails", [])
+    count = await asyncio.to_thread(_persist_icloud_addresses, config, rows)
+    return _json_ok({"synced": count})
+
+
+async def handle_account_check(request: web.Request) -> web.Response:
+    payload = await _read_json(request)
+    config = request.app[CONFIG_KEY]
+    region = _region_from(payload, config)
+    if not config.cookie_file.exists():
+        raise ApiError(409, "Configure the iCloud cookie first", "cookie_missing")
+    account = await fetch_account_info(str(config.cookie_file), region)
+    if "error" in account:
+        raise ApiError(502, account["error"], "account_check_failed")
+    ds_info = account.get("dsInfo", {})
+    full_name = ds_info.get("fullName") or " ".join(
+        part for part in [ds_info.get("firstName"), ds_info.get("lastName")] if part
+    )
+    return _json_ok(
+        {
+            "appleId": ds_info.get("appleId") or "",
+            "name": full_name,
+            "available": bool(ds_info.get("isHideMyEmailFeatureAvailable")),
+            "partition": account.get("userPartition"),
+            "maildomain": account.get("detectedMaildomainHost") or "",
+            "region": region,
+        }
+    )
+
+
+async def handle_cookie_save(request: web.Request) -> web.Response:
+    payload = await _read_json(request)
+    config = request.app[CONFIG_KEY]
+    region = _region_from(payload, config)
+    content = _required_text(
+        payload, "content", label="Cookie content", max_length=2_000_000
+    )
+    cookie, maildomain_host = parse_cookie_context(content, region)
+    if not cookie:
+        raise ApiError(
+            400, "Could not find a cookie in the pasted content", "invalid_cookie"
+        )
+    write_captured_cookie(
+        str(config.cookie_file), cookie, region, "manual-web-entry", maildomain_host
+    )
+    return _json_ok(_cookie_status(config, region))
+
+
+async def handle_cookie_capture(request: web.Request) -> web.Response:
+    payload = await _read_json(request)
+    config = request.app[CONFIG_KEY]
+    region = _region_from(payload, config)
+    captured = await _capture_cookie(
+        str(config.cookie_file),
+        region,
+        config.data_dir / ".cookie-browser-profile",
+        show_account=False,
+    )
+    if not captured:
+        raise ApiError(
+            501,
+            "Browser capture is unavailable. Install the capture extra or paste the cookie manually.",
+            "capture_unavailable",
+        )
+    return _json_ok(_cookie_status(config, region))
+
+
+async def handle_inbox_config_get(request: web.Request) -> web.Response:
+    return _json_ok(_inbox_config_summary(request.app[CONFIG_KEY]))
+
+
+async def handle_inbox_config_put(request: web.Request) -> web.Response:
+    payload = await _read_json(request)
+    config = request.app[CONFIG_KEY]
+    host = _required_text(payload, "host", label="IMAP host", max_length=255)
+    port = _bounded_int(
+        payload.get("port"),
+        label="IMAP port",
+        minimum=1,
+        maximum=65535,
+        default=993,
+    )
+    username = str(payload.get("username") or "").strip()
+    existing_config = None
+    if config.inbox_config_file.exists():
+        try:
+            existing_config = load_config(str(config.inbox_config_file))
+        except (OSError, KeyError, TypeError, UnicodeError, ValueError):
+            existing_config = None
+    if not username and existing_config:
+        username = existing_config.username
+    if not username:
+        raise ApiError(400, "IMAP username is required", "missing_field")
+    if len(username) > 320:
+        raise ApiError(400, "IMAP username is too long", "invalid_field")
+    password = str(payload.get("password") or "")
+    identity_unchanged = bool(
+        existing_config
+        and host.casefold() == existing_config.host.casefold()
+        and username.casefold() == existing_config.username.casefold()
+    )
+    if not password and identity_unchanged:
+        password = existing_config.password
+    if not password:
+        raise ApiError(400, "IMAP password is required", "missing_field")
+    if len(password) > 4096:
+        raise ApiError(400, "IMAP password is too long", "invalid_field")
+    folder = str(payload.get("folder") or "INBOX").strip() or "INBOX"
+    if len(folder) > 255 or any(character in folder for character in "\r\n\x00"):
+        raise ApiError(400, "IMAP folder is too long", "invalid_field")
+    trash_folder = str(
+        payload.get("trashFolder")
+        or (existing_config.trash_folder if existing_config else "Deleted Messages")
+    ).strip()
+    if not trash_folder:
+        raise ApiError(400, "IMAP trash folder is required", "missing_field")
+    if len(trash_folder) > 255 or any(
+        character in trash_folder for character in "\r\n\x00"
+    ):
+        raise ApiError(400, "IMAP trash folder is invalid", "invalid_field")
+    use_ssl = payload.get("useSsl", True)
+    if not isinstance(use_ssl, bool):
+        raise ApiError(400, "useSsl must be a boolean", "invalid_field")
+    inbox_config = InboxConfig(
+        host=host,
+        port=port,
+        username=username,
+        password=password,
+        folder=folder,
+        trash_folder=trash_folder,
+        use_ssl=use_ssl,
+    )
+    await asyncio.to_thread(save_config, inbox_config, str(config.inbox_config_file))
+    await asyncio.to_thread(_ensure_db, config)
+    push_service = request.app[INBOX_PUSH_SERVICE_KEY]
+    if push_service is not None:
+        push_service.request_reconnect()
+    return _json_ok(_inbox_config_summary(config))
+
+
+def _load_inbox_or_error(config: WebConfig) -> InboxConfig:
+    try:
+        return load_config(str(config.inbox_config_file))
+    except FileNotFoundError as exc:
+        raise ApiError(409, str(exc), "inbox_not_configured") from exc
+    except (OSError, KeyError, TypeError, UnicodeError, ValueError) as exc:
+        raise ApiError(
+            409,
+            "The saved IMAP configuration is invalid. Save it again before continuing.",
+            "inbox_invalid",
+        ) from exc
+
+
+def _external_error_detail(exc: Exception, *secrets: str) -> str:
+    detail = str(exc).strip() or type(exc).__name__
+    for secret in secrets:
+        if secret:
+            detail = detail.replace(secret, "***")
+    return detail[:500]
+
+
+def _message_operation_api_error(exc: Exception, inbox_config: InboxConfig) -> ApiError:
+    if isinstance(exc, MessageNotFoundError):
+        return ApiError(404, str(exc), "message_not_found")
+    if isinstance(exc, StaleMessageReferenceError):
+        return ApiError(409, str(exc), "message_reference_stale")
+    if isinstance(exc, MessageOperationInProgressError):
+        return ApiError(409, str(exc), "message_operation_in_progress")
+    if isinstance(exc, MessageOperationConflictError):
+        return ApiError(409, str(exc), "message_operation_conflict")
+    if isinstance(exc, MessageOperationUnknownError):
+        return ApiError(409, str(exc), "message_operation_unknown")
+    if isinstance(exc, ImapCapabilityError):
+        return ApiError(409, str(exc), "imap_delete_unsupported")
+    if isinstance(exc, ValueError):
+        return ApiError(409, str(exc), "message_delete_conflict")
+    detail = _external_error_detail(exc, inbox_config.password)
+    return ApiError(
+        502,
+        f"IMAP message operation failed: {detail}",
+        "message_delete_failed",
+    )
+
+
+def _message_deletion_payload(result: MessageDeletion) -> dict[str, Any]:
+    return {"id": result.message_id, "action": result.action}
+
+
+async def handle_inbox_sync(request: web.Request) -> web.Response:
+    payload = await _read_json(request)
+    config = request.app[CONFIG_KEY]
+    limit = _bounded_int(
+        payload.get("limit"),
+        label="Limit",
+        minimum=1,
+        maximum=MAX_LIST_LIMIT,
+        default=100,
+    )
+    inbox_config = _load_inbox_or_error(config)
+    try:
+        push_service = request.app[INBOX_PUSH_SERVICE_KEY]
+        if push_service is None:
+            inserted = await asyncio.to_thread(
+                sync_inbox, inbox_config, str(config.db_file), limit
+            )
+        else:
+            inserted = await asyncio.to_thread(
+                push_service.sync_configured,
+                limit,
+                reason="manual",
+            )
+    except InboxPushSyncError as exc:
+        raise ApiError(
+            502,
+            f"IMAP sync failed: {exc}",
+            "inbox_sync_failed",
+        ) from None
+    except Exception as exc:
+        detail = _external_error_detail(exc, inbox_config.password)
+        raise ApiError(502, f"IMAP sync failed: {detail}", "inbox_sync_failed") from exc
+    return _json_ok({"inserted": len(inserted), "messages": inserted[:20]})
+
+
+async def handle_message_delete(request: web.Request) -> web.Response:
+    payload = await _read_json(request)
+    raw_message_id = payload.get("id")
+    if raw_message_id in (None, ""):
+        raise ApiError(400, "Message id is required", "missing_field")
+    message_id = _bounded_int(
+        raw_message_id,
+        label="Message id",
+        minimum=1,
+        maximum=9_223_372_036_854_775_807,
+        default=1,
+    )
+    action = str(payload.get("action") or "").strip().lower()
+    if action not in MESSAGE_DELETE_ACTIONS:
+        raise ApiError(
+            400,
+            "Message action must be trash or permanent",
+            "invalid_field",
+        )
+
+    config = request.app[CONFIG_KEY]
+    inbox_config = _load_inbox_or_error(config)
+    try:
+        result = await asyncio.to_thread(
+            delete_message,
+            inbox_config,
+            message_id,
+            action=action,
+            db_file=str(config.db_file),
+        )
+    except Exception as exc:
+        raise _message_operation_api_error(exc, inbox_config) from exc
+    return _json_ok(_message_deletion_payload(result))
+
+
+async def handle_message_resolution(request: web.Request) -> web.Response:
+    payload = await _read_json(request)
+    raw_message_id = payload.get("id")
+    if raw_message_id in (None, ""):
+        raise ApiError(400, "Message id is required", "missing_field")
+    message_id = _bounded_int(
+        raw_message_id,
+        label="Message id",
+        minimum=1,
+        maximum=9_223_372_036_854_775_807,
+        default=1,
+    )
+    resolution = str(payload.get("resolution") or "").strip().lower()
+    if resolution not in MESSAGE_OPERATION_RESOLUTIONS:
+        raise ApiError(
+            400,
+            "Message resolution must be copied or not_copied",
+            "invalid_field",
+        )
+    destination_folder = _optional_text(
+        payload,
+        "destinationFolder",
+        label="Message operation destination folder",
+        max_length=255,
+    )
+    if not destination_folder:
+        raise ApiError(
+            400,
+            "Message operation destination folder is required",
+            "missing_field",
+        )
+    operation_updated_at = _optional_text(
+        payload,
+        "operationUpdatedAt",
+        label="Message operation version",
+        max_length=128,
+    )
+    if not operation_updated_at:
+        raise ApiError(
+            400,
+            "Message operation version is required",
+            "missing_field",
+        )
+
+    config = request.app[CONFIG_KEY]
+    inbox_config = _load_inbox_or_error(config)
+    try:
+        await asyncio.to_thread(
+            resolve_message_operation,
+            inbox_config,
+            message_id,
+            resolution=resolution,
+            destination_folder=destination_folder,
+            operation_updated_at=operation_updated_at,
+            db_file=str(config.db_file),
+        )
+        result = await asyncio.to_thread(
+            delete_message,
+            inbox_config,
+            message_id,
+            action="trash",
+            db_file=str(config.db_file),
+        )
+    except Exception as exc:
+        raise _message_operation_api_error(exc, inbox_config) from exc
+    return _json_ok(_message_deletion_payload(result))
+
+
+def _load_smtp_or_error(config: WebConfig) -> SmtpConfig:
+    try:
+        return load_smtp_config(config.smtp_config_file)
+    except FileNotFoundError as exc:
+        raise ApiError(409, "Configure SMTP first", "smtp_not_configured") from exc
+    except (OSError, KeyError, ValueError) as exc:
+        raise ApiError(
+            409, "The saved SMTP configuration is invalid", "smtp_invalid"
+        ) from exc
+
+
+def _smtp_config_from_payload(payload: dict[str, Any], config: WebConfig) -> SmtpConfig:
+    existing_config = None
+    if config.smtp_config_file.exists():
+        try:
+            existing_config = load_smtp_config(config.smtp_config_file)
+        except (OSError, KeyError, TypeError, UnicodeError, ValueError):
+            existing_config = None
+
+    raw_host = str(payload.get("host") or "").strip()
+    host = raw_host or (existing_config.host if existing_config else "")
+    if not host:
+        raise ApiError(400, "SMTP host is required", "missing_field")
+    if len(host) > 255:
+        raise ApiError(400, "SMTP host is too long", "invalid_field")
+
+    port = _bounded_int(
+        payload.get("port"),
+        label="SMTP port",
+        minimum=1,
+        maximum=65535,
+        default=existing_config.port if existing_config else 587,
+    )
+    username = str(payload.get("username") or "").strip()
+    if not username and existing_config:
+        username = existing_config.username
+    if not SMTP_ADDRESS_RE.fullmatch(username):
+        raise ApiError(400, "SMTP username must be an email address", "invalid_field")
+
+    security = (
+        str(
+            payload.get("security")
+            or (existing_config.security if existing_config else "starttls")
+        )
+        .strip()
+        .lower()
+    )
+    if security not in SMTP_SECURITY_MODES:
+        raise ApiError(400, "SMTP security must be starttls or ssl", "invalid_field")
+
+    identity_unchanged = bool(
+        existing_config
+        and host.casefold() == existing_config.host.casefold()
+        and username.casefold() == existing_config.username.casefold()
+    )
+    password = str(payload.get("password") or "")
+    if not password and identity_unchanged:
+        password = existing_config.password
+    if not password:
+        raise ApiError(400, "SMTP password is required", "missing_field")
+    if len(password) > 4096:
+        raise ApiError(400, "SMTP password is too long", "invalid_field")
+
+    return SmtpConfig(
+        host=host,
+        port=port,
+        username=username,
+        password=password,
+        security=security,
+    )
+
+
+def _smtp_failure_detail(exc: Exception, config: SmtpConfig) -> str:
+    return _external_error_detail(exc, config.password)
+
+
+async def handle_smtp_config_get(request: web.Request) -> web.Response:
+    return _json_ok(_smtp_config_summary(request.app[CONFIG_KEY]))
+
+
+async def handle_smtp_config_put(request: web.Request) -> web.Response:
+    payload = await _read_json(request)
+    config = request.app[CONFIG_KEY]
+    smtp_config = _smtp_config_from_payload(payload, config)
+    await asyncio.to_thread(save_smtp_config, smtp_config, config.smtp_config_file)
+    return _json_ok(_smtp_config_summary(config))
+
+
+async def handle_smtp_check(request: web.Request) -> web.Response:
+    payload = await _read_json(request)
+    config = request.app[CONFIG_KEY]
+    smtp_config = (
+        _smtp_config_from_payload(payload, config)
+        if payload
+        else _load_smtp_or_error(config)
+    )
+    try:
+        await asyncio.to_thread(check_smtp_connection, smtp_config)
+    except Exception as exc:
+        detail = _smtp_failure_detail(exc, smtp_config)
+        raise ApiError(
+            502, f"SMTP connection failed: {detail}", "smtp_connection_failed"
+        ) from exc
+    return _json_ok({"connected": True})
+
+
+async def handle_smtp_send(request: web.Request) -> web.Response:
+    payload = await _read_json(request)
+    config = request.app[CONFIG_KEY]
+    smtp_config = _load_smtp_or_error(config)
+
+    to = _recipient_addresses(payload.get("to"), label="To", required=True)
+    cc = _recipient_addresses(payload.get("cc"), label="Cc")
+    bcc = _recipient_addresses(payload.get("bcc"), label="Bcc")
+    recipient_count = len(to) + len(cc) + len(bcc)
+    if recipient_count > MAX_SMTP_RECIPIENTS:
+        raise ApiError(
+            400,
+            f"A message can include at most {MAX_SMTP_RECIPIENTS} recipients",
+            "too_many_recipients",
+        )
+
+    subject = _optional_text(payload, "subject", label="Subject", max_length=500)
+    if any(char in subject for char in "\r\n"):
+        raise ApiError(400, "Subject contains invalid characters", "invalid_header")
+    body = payload.get("body", "")
+    if not isinstance(body, str):
+        raise ApiError(400, "Body must be text", "invalid_field")
+    if not body.strip():
+        raise ApiError(400, "Body is required", "missing_field")
+    if len(body) > MAX_SMTP_BODY_LENGTH:
+        raise ApiError(400, "Body is too long", "invalid_field")
+
+    try:
+        delivery = await asyncio.to_thread(
+            send_smtp_message,
+            smtp_config,
+            to=to,
+            cc=cc,
+            bcc=bcc,
+            subject=subject,
+            body=body,
+        )
+    except Exception as exc:
+        detail = _smtp_failure_detail(exc, smtp_config)
+        raise ApiError(502, f"SMTP send failed: {detail}", "smtp_send_failed") from exc
+    return _json_ok(
+        {
+            "accepted": delivery.accepted,
+            "rejected": delivery.rejected,
+            "rejectedAddresses": list(delivery.rejected_addresses),
+            "messageId": delivery.message_id,
+        }
+    )
+
+
+async def handle_export(request: web.Request) -> web.Response:
+    await _read_json(request)
+    config = request.app[CONFIG_KEY]
+    outputs = await asyncio.to_thread(
+        export_csv_files,
+        db_file=str(config.db_file),
+        export_dir=str(config.export_dir),
+    )
+    files = [
+        {
+            "name": name,
+            "filename": path.name,
+            "url": f"/api/exports/{path.name}",
+        }
+        for name, path in outputs.items()
+    ]
+    return _json_ok({"files": files})
+
+
+async def handle_export_file(request: web.Request) -> web.StreamResponse:
+    filename = request.match_info["filename"]
+    if filename not in {"addresses.csv", "messages.csv"}:
+        raise web.HTTPNotFound()
+    path = request.app[CONFIG_KEY].export_dir / filename
+    if not path.is_file():
+        raise web.HTTPNotFound()
+    response = web.FileResponse(path)
+    response.content_type = "text/csv"
+    response.headers["Content-Disposition"] = f'attachment; filename="{filename}"'
+    response.headers["Cache-Control"] = "no-store"
+    return response
+
+
+async def _inbox_push_context(app: web.Application):
+    loop = asyncio.get_running_loop()
+    broker = app[INBOX_EVENT_BROKER_KEY]
+
+    def publish_from_thread(event: dict[str, object]) -> None:
+        try:
+            loop.call_soon_threadsafe(broker.publish, event)
+        except RuntimeError:
+            pass
+
+    config = app[CONFIG_KEY]
+    service = InboxPushService(
+        config.inbox_config_file,
+        config.db_file,
+        publish_from_thread,
+    )
+    app[INBOX_PUSH_SERVICE_KEY] = service
+    service.start()
+    try:
+        yield
+    finally:
+        await asyncio.to_thread(service.stop)
+
+
+def create_app(
+    config: WebConfig | None = None,
+    *,
+    enable_inbox_push: bool = True,
+) -> web.Application:
+    app = web.Application(
+        middlewares=[
+            security_headers_middleware,
+            api_error_middleware,
+            trusted_host_middleware,
+            same_origin_middleware,
+        ],
+        client_max_size=2 * 1024 * 1024,
+    )
+    app[CONFIG_KEY] = config or WebConfig.from_data_dir(Path.cwd())
+    app[ALLOWED_HOSTS_KEY] = frozenset({"127.0.0.1", "localhost", "::1"})
+    app[INBOX_EVENT_BROKER_KEY] = InboxEventBroker(enabled=enable_inbox_push)
+    app[INBOX_PUSH_SERVICE_KEY] = None
+    if enable_inbox_push:
+        app.cleanup_ctx.append(_inbox_push_context)
+    app.router.add_get("/", handle_index)
+    app.router.add_get("/api/health", handle_health)
+    app.router.add_get("/api/status", handle_status)
+    app.router.add_get("/api/events", handle_events)
+    app.router.add_get("/api/addresses", handle_addresses)
+    app.router.add_patch("/api/addresses/state", handle_address_state)
+    app.router.add_patch("/api/addresses/label", handle_address_label)
+    app.router.add_patch(
+        "/api/icloud/addresses/label", handle_icloud_address_label
+    )
+    app.router.add_delete("/api/addresses", handle_address_delete)
+    app.router.add_get("/api/messages", handle_messages)
+    app.router.add_get("/api/messages/{message_id}", handle_message_detail)
+    app.router.add_delete("/api/messages", handle_message_delete)
+    app.router.add_post("/api/messages/resolve", handle_message_resolution)
+    app.router.add_post("/api/generate", handle_generate)
+    app.router.add_post("/api/icloud/sync", handle_icloud_sync)
+    app.router.add_post("/api/account/check", handle_account_check)
+    app.router.add_put("/api/cookie", handle_cookie_save)
+    app.router.add_post("/api/cookie/capture", handle_cookie_capture)
+    app.router.add_get("/api/inbox/config", handle_inbox_config_get)
+    app.router.add_put("/api/inbox/config", handle_inbox_config_put)
+    app.router.add_post("/api/inbox/sync", handle_inbox_sync)
+    app.router.add_get("/api/smtp/config", handle_smtp_config_get)
+    app.router.add_put("/api/smtp/config", handle_smtp_config_put)
+    app.router.add_post("/api/smtp/check", handle_smtp_check)
+    app.router.add_post("/api/smtp/send", handle_smtp_send)
+    app.router.add_post("/api/export", handle_export)
+    app.router.add_get("/api/exports/{filename}", handle_export_file)
+    app.router.add_static("/assets", STATIC_DIR, show_index=False)
+    return app
+
+
+@click.command()
+@click.option(
+    "--host",
+    default="127.0.0.1",
+    show_default=True,
+    type=click.Choice(["127.0.0.1", "localhost", "::1"]),
+)
+@click.option("--port", default=8665, show_default=True, type=click.IntRange(1, 65535))
+@click.option(
+    "--data-dir",
+    default=".",
+    show_default=True,
+    type=click.Path(file_okay=False, path_type=Path),
+    help="Directory for cookies, SQLite data, inbox config, and exports.",
+)
+@click.option(
+    "--region",
+    default="global",
+    show_default=True,
+    type=click.Choice(["global", "china"], case_sensitive=False),
+)
+@click.option("--open-browser/--no-open-browser", default=True, show_default=True)
+def main(host: str, port: int, data_dir: Path, region: str, open_browser: bool):
+    """Run the local Hide My Email web panel."""
+    config = WebConfig.from_data_dir(data_dir, region)
+    url_host = f"[{host}]" if ":" in host and not host.startswith("[") else host
+    url = f"http://{url_host}:{port}"
+    click.echo(f"AliasDock: {url}")
+    click.echo(f"Local data: {config.data_dir}")
+    if open_browser:
+        threading.Timer(0.8, webbrowser.open, args=(url,)).start()
+    web.run_app(create_app(config), host=host, port=port, print=None)
+
+
+if __name__ == "__main__":
+    main()

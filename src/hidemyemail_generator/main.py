@@ -33,6 +33,10 @@ from hidemyemail_generator.inbox import (
     sync_inbox,
     upsert_address,
 )
+from hidemyemail_generator.security import (
+    secure_private_directory,
+    secure_private_file,
+)
 
 
 MAX_CONCURRENT_TASKS = 10
@@ -52,15 +56,24 @@ COOKIE_CAPTURE_URLS = {
 HIDEMYEMAIL_APP_PATH = "/applications/hidemyemail/current/"
 
 
+def _browser_cookie_header(cookies: list[dict]) -> str:
+    return "; ".join(
+        f"{name}={cookie.get('value', '')}"
+        for cookie in cookies
+        if (name := str(cookie.get("name") or "").strip())
+    )
+
+
 def maildomain_suffix(region: str) -> str:
     return "com.cn" if region == "china" else "com"
 
 
-def load_cookie_context(cookie_file: str, region: str) -> tuple[str, str]:
-    with open(cookie_file, "r") as f:
-        content = "\n".join(
-            line.strip() for line in f if not line.lstrip().startswith("//")
-        ).strip()
+def parse_cookie_context(raw_content: str, region: str) -> tuple[str, str]:
+    content = "\n".join(
+        line.strip()
+        for line in raw_content.splitlines()
+        if not line.lstrip().startswith("//")
+    ).strip()
     normalized_content = (
         content.replace('^"', '"')
         .replace("^'", "'")
@@ -126,6 +139,11 @@ def load_cookie_context(cookie_file: str, region: str) -> tuple[str, str]:
     return (lines[0].strip() if lines else ""), maildomain_host
 
 
+def load_cookie_context(cookie_file: str, region: str) -> tuple[str, str]:
+    content = Path(cookie_file).read_text(encoding="utf-8")
+    return parse_cookie_context(content, region)
+
+
 async def fetch_account_info(cookie_file: str, region: str) -> dict:
     cookie, maildomain_host = load_cookie_context(cookie_file, region)
     if not cookie:
@@ -178,7 +196,9 @@ def write_captured_cookie(
 ) -> None:
     path = Path(cookie_file)
     if path.exists() and path.stat().st_size > 0:
-        shutil.copy2(path, path.with_name(f"{path.name}.bak"))
+        backup_path = path.with_name(f"{path.name}.bak")
+        shutil.copy2(path, backup_path)
+        secure_private_file(backup_path)
 
     encoded_cookie = base64.b64encode(cookie.encode("utf-8")).decode("ascii")
     path.write_text(
@@ -194,6 +214,7 @@ def write_captured_cookie(
         ),
         encoding="utf-8",
     )
+    secure_private_file(path)
 
 
 class RichHideMyEmail(HideMyEmail):
@@ -293,6 +314,7 @@ class RichHideMyEmail(HideMyEmail):
                 if not self._no_output_file:
                     with open(self._output_file, "a+") as f:
                         f.write(os.linesep.join(emails) + os.linesep)
+                    secure_private_file(self._output_file)
 
                     self.console.rule()
                     self.console.log(
@@ -904,7 +926,38 @@ async def _sync_hme_to_db(
         conn.close()
 
 
-async def _capture_cookie(cookie_file: str, region: str = DEFAULT_REGION) -> bool:
+async def _activate_hide_my_email(page) -> bool:
+    name_pattern = re.compile(r"隐藏邮件地址|Hide My Email", re.IGNORECASE)
+    candidates = [
+        page.get_by_role("button", name=name_pattern).first,
+        page.get_by_role("link", name=name_pattern).first,
+        page.locator('[data-testid="hidemyemail-app-icon"]').first,
+    ]
+    text = page.get_by_text(name_pattern, exact=True).first
+    candidates.append(
+        text.locator(
+            "xpath=ancestor-or-self::*[self::button or self::a or "
+            "@role='button' or @tabindex='0'][1]"
+        )
+    )
+    candidates.append(text)
+
+    for candidate in candidates:
+        try:
+            if await candidate.count() and await candidate.is_visible():
+                await candidate.click(timeout=2000)
+                return True
+        except Exception:
+            continue
+    return False
+
+
+async def _capture_cookie(
+    cookie_file: str,
+    region: str = DEFAULT_REGION,
+    profile_dir: str | Path = ".cookie-browser-profile",
+    show_account: bool = True,
+) -> bool:
     console = Console()
     try:
         from playwright.async_api import async_playwright
@@ -921,11 +974,11 @@ async def _capture_cookie(cookie_file: str, region: str = DEFAULT_REGION) -> boo
             )
         return False
 
-    profile_dir = Path(".cookie-browser-profile").resolve()
-    profile_dir.mkdir(exist_ok=True)
+    profile_dir = Path(profile_dir).resolve()
+    profile_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    secure_private_directory(profile_dir)
 
     loop = asyncio.get_running_loop()
-    captured = loop.create_future()
 
     async with async_playwright() as playwright:
         context = None
@@ -957,68 +1010,80 @@ async def _capture_cookie(cookie_file: str, region: str = DEFAULT_REGION) -> boo
                     console.log(f"[dim]{last_error}[/]")
                 return False
 
-        page = context.pages[0] if context.pages else await context.new_page()
+        try:
+            page = context.pages[0] if context.pages else await context.new_page()
+            request_candidates: list[tuple[str, str]] = []
 
-        def on_request(request):
-            if HIDEMYEMAIL_APP_PATH not in request.url:
-                return
-            if "rootDomain=www" not in request.url:
-                return
+            def on_request(request):
+                if HIDEMYEMAIL_APP_PATH not in request.url:
+                    return
+                if "rootDomain=www" not in request.url:
+                    return
 
-            cookie = request.headers.get("cookie", "")
-            if cookie and not captured.done():
-                captured.set_result((request.url, cookie))
+                cookie = request.headers.get("cookie", "")
+                if cookie:
+                    request_candidates.append((request.url, cookie))
 
-        context.on("request", on_request)
+            context.on("request", on_request)
 
-        console.print(
-            "A browser window opened. Log in if needed; the tool will click Hide My Email and capture the request. / 已打开浏览器；如需登录请先登录，工具会点击隐藏邮件地址并捕获请求。"
-        )
-        await page.goto(COOKIE_CAPTURE_URLS[region], wait_until="domcontentloaded")
-
-        clicked = False
-        deadline = loop.time() + 300
-        selectors = [
-            'button[aria-label*="隐藏邮件地址"]',
-            'button[aria-label*="Hide My Email"]',
-            '[data-testid="hidemyemail-app-icon"]',
-            "text=隐藏邮件地址",
-            "text=Hide My Email",
-        ]
-
-        while not captured.done() and loop.time() < deadline:
-            if not clicked:
-                for selector in selectors:
-                    locator = page.locator(selector).first
-                    try:
-                        if await locator.count():
-                            await locator.click(timeout=2000)
-                            clicked = True
-                            break
-                    except Exception:
-                        continue
-            await asyncio.sleep(1)
-
-        if not captured.done():
-            await context.close()
-            console.log(
-                "[bold red][ERR][/] Timed out waiting for the Hide My Email app request / 等待隐藏邮件地址应用请求超时"
+            console.print(
+                "A browser window opened. Log in if needed; the signed-in session will be detected automatically. / 已打开浏览器；如需登录请先登录，登录状态会自动检测。"
             )
-            return False
+            await page.goto(COOKIE_CAPTURE_URLS[region], wait_until="domcontentloaded")
 
-        request_url, cookie = captured.result()
-        account = await fetch_account_info_from_cookie(cookie, region)
-        if "error" in account:
-            await context.close()
-            console.log(f"[bold red][ERR][/] Captured cookie did not validate: {account['error']}")
-            return False
+            deadline = loop.time() + 300
+            next_click_at = 0.0
+            checked_cookies: set[str] = set()
+            validated_capture = None
 
-        maildomain_host = account.get("detectedMaildomainHost") or ""
-        write_captured_cookie(cookie_file, cookie, region, request_url, maildomain_host)
-        await context.close()
+            while validated_capture is None and loop.time() < deadline:
+                candidates = request_candidates[:]
+                request_candidates.clear()
+                browser_cookies = await context.cookies(SETUP_VALIDATE_URLS[region])
+                browser_cookie = _browser_cookie_header(browser_cookies)
+                if browser_cookie:
+                    candidates.append((SETUP_VALIDATE_URLS[region], browser_cookie))
+
+                for request_url, cookie in candidates:
+                    if "X-APPLE-WEBAUTH-USER=" not in cookie:
+                        continue
+                    if cookie in checked_cookies:
+                        continue
+                    checked_cookies.add(cookie)
+                    account = await fetch_account_info_from_cookie(cookie, region)
+                    if "error" not in account:
+                        validated_capture = (request_url, cookie, account)
+                        break
+
+                if validated_capture is not None:
+                    break
+
+                now = loop.time()
+                if now >= next_click_at:
+                    await _activate_hide_my_email(page)
+                    next_click_at = now + 3
+                await asyncio.sleep(1)
+
+            if validated_capture is None:
+                console.log(
+                    "[bold red][ERR][/] Timed out waiting for a valid signed-in iCloud session / 等待有效的 iCloud 登录状态超时"
+                )
+                return False
+
+            request_url, cookie, account = validated_capture
+            maildomain_host = account.get("detectedMaildomainHost") or ""
+            write_captured_cookie(
+                cookie_file, cookie, region, request_url, maildomain_host
+            )
+        finally:
+            try:
+                await context.close()
+            except Exception:
+                pass
 
     console.log(f'[bold green][OK][/] Captured and saved cookie to "{cookie_file}" / 已捕获并保存 Cookie')
-    await _whoami(cookie_file, region)
+    if show_account:
+        await _whoami(cookie_file, region)
     return True
 
 

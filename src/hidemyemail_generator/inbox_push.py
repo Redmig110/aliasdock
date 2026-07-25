@@ -1,0 +1,433 @@
+from __future__ import annotations
+
+import imaplib
+import logging
+import re
+import select
+import threading
+import time
+from pathlib import Path
+from typing import Callable
+
+from hidemyemail_generator.inbox import (
+    DEFAULT_IMAP_TIMEOUT_SECONDS,
+    InboxConfig,
+    InboxSyncCancelledError,
+    _mailbox_argument,
+    load_config,
+    sync_inbox,
+    utc_now,
+)
+
+
+LOGGER = logging.getLogger(__name__)
+DEFAULT_IDLE_RENEW_SECONDS = 25 * 60
+DEFAULT_IDLE_POLL_SECONDS = 0.5
+DEFAULT_RETRY_INITIAL_SECONDS = 2.0
+DEFAULT_RETRY_MAX_SECONDS = 60.0
+DEFAULT_PUSH_SYNC_LIMIT = 200
+MAX_DRAIN_BATCHES = 50
+IDLE_CHANGE_RE = re.compile(
+    rb"^\*\s+\d+\s+(?:EXISTS|EXPUNGE|RECENT|FETCH)\b",
+    re.IGNORECASE,
+)
+
+PushEventCallback = Callable[[dict[str, object]], None]
+
+
+class ImapIdleUnsupportedError(RuntimeError):
+    pass
+
+
+class InboxPushSyncError(RuntimeError):
+    pass
+
+
+def _close_mailbox(mailbox: imaplib.IMAP4 | None) -> None:
+    if mailbox is None:
+        return
+    try:
+        mailbox.logout()
+    except Exception:
+        try:
+            mailbox.shutdown()
+        except Exception:
+            pass
+
+
+def open_idle_mailbox(
+    config: InboxConfig,
+    timeout: int = DEFAULT_IMAP_TIMEOUT_SECONDS,
+) -> imaplib.IMAP4:
+    mailbox = None
+    try:
+        mailbox = (
+            imaplib.IMAP4_SSL(config.host, config.port, timeout=timeout)
+            if config.use_ssl
+            else imaplib.IMAP4(config.host, config.port, timeout=timeout)
+        )
+        mailbox.login(config.username, config.password)
+        status, data = mailbox.capability()
+        if status != "OK":
+            raise RuntimeError("IMAP CAPABILITY failed after login")
+        capabilities = {
+            capability.upper()
+            for item in data or []
+            if isinstance(item, bytes)
+            for capability in item.decode("ascii", "replace").split()
+        }
+        if "IDLE" not in capabilities:
+            raise ImapIdleUnsupportedError(
+                "The configured IMAP server does not advertise IDLE after login"
+            )
+        status, _ = mailbox.select(_mailbox_argument(config.folder), readonly=True)
+        if status != "OK":
+            raise RuntimeError(f"Could not select IMAP folder: {config.folder}")
+        return mailbox
+    except Exception:
+        _close_mailbox(mailbox)
+        raise
+
+
+def wait_for_idle_change(
+    mailbox: imaplib.IMAP4,
+    stop_event: threading.Event,
+    reconnect_event: threading.Event,
+    *,
+    renew_seconds: float = DEFAULT_IDLE_RENEW_SECONDS,
+    poll_seconds: float = DEFAULT_IDLE_POLL_SECONDS,
+    selector=select.select,
+    monotonic=time.monotonic,
+) -> bool:
+    if renew_seconds < 0 or poll_seconds <= 0:
+        raise ValueError("IMAP IDLE timing values are invalid")
+
+    # Python 3.12 and 3.13 do not expose a public imaplib IDLE API.
+    tag = mailbox._new_tag()
+    mailbox.send(tag + b" IDLE\r\n")
+
+    changed = False
+    while True:
+        response = mailbox._get_response()
+        if mailbox.tagged_commands.get(tag) is not None:
+            status, _ = mailbox._command_complete("IDLE", tag)
+            if status != "OK":
+                raise RuntimeError("IMAP IDLE was rejected")
+            return False
+        if response is None:
+            break
+        if IDLE_CHANGE_RE.match(response):
+            changed = True
+        mailbox._check_bye()
+
+    deadline = monotonic() + renew_seconds
+    while not changed and not stop_event.is_set() and not reconnect_event.is_set():
+        remaining = deadline - monotonic()
+        if remaining <= 0:
+            break
+        readable, _, _ = selector(
+            [mailbox.sock],
+            [],
+            [],
+            min(poll_seconds, remaining),
+        )
+        if not readable:
+            continue
+        response = mailbox._get_response()
+        mailbox._check_bye()
+        if response and IDLE_CHANGE_RE.match(response):
+            changed = True
+            break
+        if mailbox.tagged_commands.get(tag) is not None:
+            status, _ = mailbox._command_complete("IDLE", tag)
+            if status != "OK":
+                raise RuntimeError("IMAP IDLE ended unexpectedly")
+            return changed
+
+    mailbox.send(b"DONE\r\n")
+    status, _ = mailbox._command_complete("IDLE", tag)
+    if status != "OK":
+        raise RuntimeError("IMAP IDLE could not be completed")
+    return changed
+
+
+class InboxPushService:
+    def __init__(
+        self,
+        config_file: Path | str,
+        db_file: Path | str,
+        on_event: PushEventCallback,
+        *,
+        sync_limit: int = DEFAULT_PUSH_SYNC_LIMIT,
+        idle_renew_seconds: float = DEFAULT_IDLE_RENEW_SECONDS,
+        retry_initial_seconds: float = DEFAULT_RETRY_INITIAL_SECONDS,
+        retry_max_seconds: float = DEFAULT_RETRY_MAX_SECONDS,
+        config_loader=load_config,
+        sync_runner=sync_inbox,
+        mailbox_factory=open_idle_mailbox,
+        idle_waiter=wait_for_idle_change,
+    ) -> None:
+        self.config_file = str(config_file)
+        self.db_file = str(db_file)
+        self.on_event = on_event
+        self.sync_limit = sync_limit
+        self.idle_renew_seconds = idle_renew_seconds
+        self.retry_initial_seconds = retry_initial_seconds
+        self.retry_max_seconds = retry_max_seconds
+        self._config_loader = config_loader
+        self._sync_runner = sync_runner
+        self._mailbox_factory = mailbox_factory
+        self._idle_waiter = idle_waiter
+        self._stop_event = threading.Event()
+        self._reconnect_event = threading.Event()
+        self._sync_lock = threading.Lock()
+        self._generation_lock = threading.Lock()
+        self._mailbox_lock = threading.Lock()
+        self._generation = 0
+        self._idle_mailbox: imaplib.IMAP4 | None = None
+        self._sync_mailbox: imaplib.IMAP4 | None = None
+        self._thread: threading.Thread | None = None
+
+    @property
+    def running(self) -> bool:
+        return bool(self._thread and self._thread.is_alive())
+
+    def start(self) -> None:
+        if self.running:
+            return
+        self._stop_event.clear()
+        self._reconnect_event.clear()
+        self._thread = threading.Thread(
+            target=self._run,
+            name="hidemyemail-imap-idle",
+            daemon=True,
+        )
+        self._thread.start()
+
+    def stop(self, timeout: float = DEFAULT_IMAP_TIMEOUT_SECONDS + 5.0) -> None:
+        self._stop_event.set()
+        self._reconnect_event.set()
+        self._interrupt_mailboxes()
+        thread = self._thread
+        if thread and thread is not threading.current_thread():
+            thread.join(timeout)
+            if thread.is_alive():
+                raise TimeoutError(
+                    f"IMAP IDLE watcher did not stop within {timeout:.1f} seconds"
+                )
+            self._thread = None
+
+    def request_reconnect(self) -> None:
+        with self._generation_lock:
+            self._generation += 1
+        self._reconnect_event.set()
+        self._interrupt_mailboxes()
+
+    def sync_configured(self, limit: int, *, reason: str) -> list[dict]:
+        with self._sync_lock:
+            config: InboxConfig | None = None
+            try:
+                generation = self._current_generation()
+                config = self._config_loader(self.config_file)
+                return self._sync_locked(
+                    config,
+                    limit,
+                    reason=reason,
+                    drain=False,
+                    generation=generation,
+                )
+            except Exception as exc:
+                raise InboxPushSyncError(self._safe_error(exc, config)) from None
+
+    def sync_once(
+        self,
+        config: InboxConfig,
+        limit: int,
+        *,
+        reason: str,
+        drain: bool = False,
+        generation: int | None = None,
+    ) -> list[dict]:
+        with self._sync_lock:
+            active_generation = (
+                self._current_generation() if generation is None else generation
+            )
+            return self._sync_locked(
+                config,
+                limit,
+                reason=reason,
+                drain=drain,
+                generation=active_generation,
+            )
+
+    def _sync_locked(
+        self,
+        config: InboxConfig,
+        limit: int,
+        *,
+        reason: str,
+        drain: bool,
+        generation: int,
+    ) -> list[dict]:
+        inserted: list[dict] = []
+        batches = MAX_DRAIN_BATCHES if drain else 1
+        for _ in range(batches):
+            self._raise_if_cancelled(generation)
+            batch = self._sync_runner(
+                config,
+                db_file=self.db_file,
+                limit=limit,
+                cancel_check=lambda: self._is_cancelled(generation),
+                mailbox_observer=self._set_sync_mailbox,
+            )
+            inserted.extend(batch)
+            if not drain or len(batch) < limit:
+                break
+        self._raise_if_cancelled(generation)
+        self._publish(
+            {
+                "type": "inbox_updated",
+                "reason": reason,
+                "inserted": len(inserted),
+                "at": utc_now(),
+            }
+        )
+        return inserted
+
+    def _current_generation(self) -> int:
+        with self._generation_lock:
+            return self._generation
+
+    def _is_cancelled(self, generation: int) -> bool:
+        return self._stop_event.is_set() or generation != self._current_generation()
+
+    def _raise_if_cancelled(self, generation: int) -> None:
+        if self._is_cancelled(generation):
+            raise InboxSyncCancelledError("IMAP push operation was cancelled")
+
+    def _publish(self, event: dict[str, object]) -> None:
+        try:
+            self.on_event(event)
+        except Exception:
+            LOGGER.exception("Failed to publish an IMAP push event")
+
+    def _publish_status(
+        self,
+        status: str,
+        *,
+        error: str | None = None,
+        retry_in: float | None = None,
+    ) -> None:
+        event: dict[str, object] = {
+            "type": "inbox_status",
+            "status": status,
+            "connected": status == "connected",
+            "at": utc_now(),
+        }
+        if error:
+            event["lastError"] = error
+        if retry_in is not None:
+            event["retryIn"] = round(retry_in, 1)
+        self._publish(event)
+
+    def _safe_error(self, exc: Exception, config: InboxConfig | None) -> str:
+        detail = str(exc).strip() or type(exc).__name__
+        if config and config.password:
+            detail = detail.replace(config.password, "***")
+        return detail[:300]
+
+    def _set_idle_mailbox(self, mailbox: imaplib.IMAP4 | None) -> None:
+        with self._mailbox_lock:
+            self._idle_mailbox = mailbox
+
+    def _set_sync_mailbox(self, mailbox: imaplib.IMAP4 | None) -> None:
+        with self._mailbox_lock:
+            self._sync_mailbox = mailbox
+
+    def _interrupt_mailboxes(self) -> None:
+        with self._mailbox_lock:
+            mailboxes = (self._idle_mailbox, self._sync_mailbox)
+        for mailbox in {item for item in mailboxes if item is not None}:
+            try:
+                mailbox.shutdown()
+            except Exception:
+                pass
+
+    def _run(self) -> None:
+        retry_delay = self.retry_initial_seconds
+        while not self._stop_event.is_set():
+            self._reconnect_event.clear()
+            generation = self._current_generation()
+            config: InboxConfig | None = None
+            mailbox: imaplib.IMAP4 | None = None
+            try:
+                config = self._config_loader(self.config_file)
+            except FileNotFoundError:
+                self._publish_status("unconfigured")
+                self._reconnect_event.wait(60.0)
+                continue
+            except Exception as exc:
+                self._publish_status(
+                    "reconnecting",
+                    error=self._safe_error(exc, None),
+                    retry_in=retry_delay,
+                )
+                self._reconnect_event.wait(retry_delay)
+                retry_delay = min(retry_delay * 2, self.retry_max_seconds)
+                continue
+
+            try:
+                self._publish_status("connecting")
+                mailbox = self._mailbox_factory(config)
+                self._set_idle_mailbox(mailbox)
+                self._raise_if_cancelled(generation)
+                self.sync_once(
+                    config,
+                    self.sync_limit,
+                    reason="connected",
+                    drain=True,
+                    generation=generation,
+                )
+                self._publish_status("connected")
+                retry_delay = self.retry_initial_seconds
+
+                while (
+                    not self._stop_event.is_set() and not self._reconnect_event.is_set()
+                ):
+                    changed = self._idle_waiter(
+                        mailbox,
+                        self._stop_event,
+                        self._reconnect_event,
+                        renew_seconds=self.idle_renew_seconds,
+                    )
+                    if changed:
+                        self.sync_once(
+                            config,
+                            self.sync_limit,
+                            reason="idle",
+                            drain=True,
+                            generation=generation,
+                        )
+            except InboxSyncCancelledError:
+                pass
+            except ImapIdleUnsupportedError as exc:
+                if not self._stop_event.is_set():
+                    self._publish_status(
+                        "unsupported",
+                        error=self._safe_error(exc, config),
+                    )
+                    self._reconnect_event.wait(300.0)
+            except Exception as exc:
+                if not self._stop_event.is_set() and not self._reconnect_event.is_set():
+                    self._publish_status(
+                        "reconnecting",
+                        error=self._safe_error(exc, config),
+                        retry_in=retry_delay,
+                    )
+                    self._reconnect_event.wait(retry_delay)
+                    retry_delay = min(retry_delay * 2, self.retry_max_seconds)
+            finally:
+                self._set_idle_mailbox(None)
+                _close_mailbox(mailbox)
+
+        self._publish_status("stopped")

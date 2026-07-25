@@ -1,0 +1,2023 @@
+"use strict";
+
+const VIEW_META = {
+  dashboard: { title: "概览", eyebrow: "AliasDock" },
+  addresses: { title: "地址", eyebrow: "隐藏邮箱管理" },
+  inbox: { title: "收件台", eyebrow: "本地邮件与验证码" },
+  settings: { title: "设置", eyebrow: "凭据与数据源" },
+};
+
+const STATE_LABELS = {
+  unused: "可用",
+  used: "已用",
+  trash: "废弃",
+};
+
+const SOURCE_LABELS = {
+  generated: "面板生成",
+  icloud: "iCloud",
+  inbox: "收件箱",
+  manual: "手动",
+};
+
+const state = {
+  view: "dashboard",
+  region: localStorage.getItem("hme-region") || "global",
+  addressFilter: "all",
+  addressSearch: "",
+  addressLabelEmail: null,
+  addressLabelSaving: false,
+  messageFilter: "all",
+  messageSearch: "",
+  messageSearchTimer: null,
+  messageLoadRequestId: 0,
+  recentMessageLoadRequestId: 0,
+  messageLoading: false,
+  messageLoadError: false,
+  messageDetailRequestId: 0,
+  selectedMessageIds: new Set(),
+  addresses: [],
+  messages: [],
+  recentMessages: [],
+  blockedMessageIds: new Set(),
+  messageBatchBusy: false,
+  inboxSyncing: false,
+  inboxEventSource: null,
+  inboxPushRefreshTimer: null,
+  pendingInboxPushEvent: null,
+  status: null,
+  inboxConfig: { configured: false, trashFolder: "Deleted Messages" },
+  smtpConfig: { configured: false },
+  smtpSending: false,
+  smtpSendRequestId: 0,
+};
+
+function byId(id) {
+  return document.getElementById(id);
+}
+
+function makeIcon(name) {
+  const icon = document.createElement("i");
+  icon.dataset.lucide = name;
+  icon.setAttribute("aria-hidden", "true");
+  return icon;
+}
+
+function renderIcons(root = document) {
+  if (!window.lucide || typeof window.lucide.createIcons !== "function") {
+    return;
+  }
+  try {
+    window.lucide.createIcons({
+      root,
+      attrs: {
+        "aria-hidden": "true",
+        "stroke-width": 1.8,
+      },
+    });
+  } catch (_error) {
+    window.lucide.createIcons();
+  }
+}
+
+function setText(id, value, fallback = "0") {
+  const element = byId(id);
+  if (element) {
+    element.textContent = value === null || value === undefined || value === "" ? fallback : String(value);
+  }
+}
+
+function clearElement(element) {
+  while (element.firstChild) {
+    element.removeChild(element.firstChild);
+  }
+}
+
+function createTextElement(tag, className, value) {
+  const element = document.createElement(tag);
+  if (className) {
+    element.className = className;
+  }
+  element.textContent = value || "";
+  return element;
+}
+
+function formatTime(value) {
+  if (!value) {
+    return "-";
+  }
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) {
+    return value;
+  }
+  return new Intl.DateTimeFormat("zh-CN", {
+    month: "2-digit",
+    day: "2-digit",
+    hour: "2-digit",
+    minute: "2-digit",
+  }).format(date);
+}
+
+function formatFullTime(value) {
+  if (!value) {
+    return "-";
+  }
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) {
+    return value;
+  }
+  return new Intl.DateTimeFormat("zh-CN", {
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+    hour: "2-digit",
+    minute: "2-digit",
+    second: "2-digit",
+  }).format(date);
+}
+
+async function api(path, options = {}) {
+  const request = {
+    method: options.method || "GET",
+    headers: { Accept: "application/json" },
+  };
+  if (options.body !== undefined) {
+    request.headers["Content-Type"] = "application/json";
+    request.body = JSON.stringify(options.body);
+  }
+  const response = await fetch(path, request);
+  let payload;
+  try {
+    payload = await response.json();
+  } catch (_error) {
+    throw new Error(`本地服务返回了无效响应 (${response.status})`);
+  }
+  if (!response.ok || !payload.ok) {
+    const error = new Error(payload?.error?.message || `请求失败 (${response.status})`);
+    error.code = payload?.error?.code || "";
+    error.status = response.status;
+    throw error;
+  }
+  return payload.data;
+}
+
+function setBusy(button, busy) {
+  if (!button) {
+    return;
+  }
+  button.disabled = busy;
+  button.classList.toggle("is-loading", busy);
+  button.setAttribute("aria-busy", String(busy));
+}
+
+function toast(title, message, type = "success") {
+  const region = byId("toast-region");
+  const item = document.createElement("div");
+  item.className = `toast${type === "error" ? " is-error" : ""}`;
+  item.setAttribute("role", type === "error" ? "alert" : "status");
+  item.appendChild(makeIcon(type === "error" ? "circle-alert" : "circle-check"));
+
+  const copy = document.createElement("div");
+  copy.appendChild(createTextElement("strong", "", title));
+  copy.appendChild(createTextElement("span", "", message));
+  item.appendChild(copy);
+  region.appendChild(item);
+  renderIcons(item);
+
+  window.setTimeout(() => {
+    item.remove();
+  }, type === "error" ? 6500 : 4200);
+}
+
+async function withBusy(button, operation) {
+  setBusy(button, true);
+  try {
+    return await operation();
+  } catch (error) {
+    toast("操作未完成", error.message, "error");
+    throw error;
+  } finally {
+    setBusy(button, false);
+  }
+}
+
+async function copyText(value, label = "内容") {
+  try {
+    await navigator.clipboard.writeText(value);
+  } catch (_error) {
+    const textarea = document.createElement("textarea");
+    textarea.value = value;
+    textarea.style.position = "fixed";
+    textarea.style.opacity = "0";
+    document.body.appendChild(textarea);
+    textarea.select();
+    document.execCommand("copy");
+    textarea.remove();
+  }
+  toast("已复制", `${label}已写入剪贴板`);
+}
+
+function makeCopyButton(value, label) {
+  const button = document.createElement("button");
+  button.type = "button";
+  button.className = "copy-button";
+  button.title = `复制${label}`;
+  button.setAttribute("aria-label", `复制${label}`);
+  button.appendChild(makeIcon("copy"));
+  button.addEventListener("click", () => copyText(value, label));
+  return button;
+}
+
+function setView(view) {
+  if (!VIEW_META[view]) {
+    return;
+  }
+  state.view = view;
+  document.querySelectorAll("[data-view-panel]").forEach((panel) => {
+    panel.hidden = panel.dataset.viewPanel !== view;
+  });
+  document.querySelectorAll("[data-view]").forEach((button) => {
+    const active = button.dataset.view === view;
+    button.classList.toggle("is-active", active);
+    if (active) {
+      button.setAttribute("aria-current", "page");
+    } else {
+      button.removeAttribute("aria-current");
+    }
+  });
+  setText("view-title", VIEW_META[view].title, "");
+  setText("view-eyebrow", VIEW_META[view].eyebrow, "");
+  byId("main-content").focus({ preventScroll: true });
+  window.scrollTo({ top: 0, behavior: "smooth" });
+
+  if (view === "addresses") {
+    loadAddresses().catch(() => {});
+  } else if (view === "inbox") {
+    loadMessages().catch(() => {});
+  } else if (view === "settings") {
+    Promise.all([loadInboxConfig(), loadSmtpConfig()]).catch(() => {});
+  }
+}
+
+function applyRegion(region) {
+  state.region = region === "china" ? "china" : "global";
+  localStorage.setItem("hme-region", state.region);
+  document.querySelectorAll("[data-region]").forEach((button) => {
+    button.setAttribute("aria-pressed", String(button.dataset.region === state.region));
+  });
+}
+
+function applyTheme(theme) {
+  const resolved = theme === "dark" ? "dark" : "light";
+  document.documentElement.dataset.theme = resolved;
+  localStorage.setItem("hme-theme", resolved);
+  const button = byId("theme-toggle");
+  if (button) {
+    const targetTheme = resolved === "dark" ? "浅色" : "深色";
+    clearElement(button);
+    button.appendChild(makeIcon(resolved === "dark" ? "sun" : "moon"));
+    const label = createTextElement("span", "theme-toggle-label", `切换为${targetTheme}`);
+    label.id = "theme-toggle-label";
+    button.appendChild(label);
+    button.title = `切换到${targetTheme}模式`;
+    button.setAttribute("aria-label", `切换为${targetTheme}`);
+    renderIcons(button);
+  }
+  const themeColor = document.querySelector('meta[name="theme-color"]');
+  if (themeColor) {
+    themeColor.content = resolved === "dark" ? "#151719" : "#f4f6f8";
+  }
+}
+
+function initialTheme() {
+  const saved = localStorage.getItem("hme-theme");
+  if (saved === "light" || saved === "dark") {
+    return saved;
+  }
+  return window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
+}
+
+async function loadStatus() {
+  const data = await api("/api/status");
+  state.status = data;
+  renderStatus();
+  return data;
+}
+
+function renderStatus() {
+  if (!state.status) {
+    return;
+  }
+  const {
+    counts,
+    cookie,
+    inbox,
+    inboxPush = { status: "disabled", connected: false },
+    smtp = { configured: false },
+  } = state.status;
+  state.smtpConfig = smtp;
+  setText("metric-addresses", counts.addresses);
+  setText("metric-unused", counts.unused);
+  setText("metric-messages", counts.messages);
+  setText("metric-codes", counts.codes);
+
+  byId("cookie-banner").hidden = cookie.configured;
+  const chip = byId("cookie-state-chip");
+  chip.classList.toggle("is-configured", cookie.configured);
+  chip.querySelector("span").textContent = cookie.configured ? "Cookie 已配置" : "Cookie 未配置";
+
+  const cookieStatus = byId("settings-cookie-status");
+  cookieStatus.textContent = cookie.configured ? "已配置" : "未配置";
+  cookieStatus.classList.toggle("is-configured", cookie.configured);
+
+  const inboxStatus = byId("settings-inbox-status");
+  inboxStatus.textContent = inbox.configured ? "已配置" : "未配置";
+  inboxStatus.classList.toggle("is-configured", inbox.configured);
+
+  const smtpStatus = byId("settings-smtp-status");
+  smtpStatus.textContent = smtp.configured ? "已配置" : smtp.invalid ? "配置无效" : "未配置";
+  smtpStatus.classList.toggle("is-configured", smtp.configured);
+  renderInboxPushStatus(inboxPush);
+  updateComposeAvailability();
+}
+
+function renderInboxPushStatus(push = {}) {
+  const element = byId("inbox-push-status");
+  if (!element) {
+    return;
+  }
+  const status = push.status || "disabled";
+  const labels = {
+    starting: "启动监听",
+    connecting: "连接中",
+    connected: "实时收信",
+    reconnecting: "等待重连",
+    unsupported: "不支持推送",
+    unconfigured: "等待配置",
+    stopped: "监听已停止",
+    disabled: "推送已关闭",
+  };
+  element.querySelector("span:last-child").textContent = labels[status] || "连接异常";
+  element.classList.toggle("is-ready", status === "connected");
+  element.classList.toggle(
+    "is-warning",
+    ["starting", "connecting", "reconnecting"].includes(status),
+  );
+  element.classList.toggle(
+    "is-error",
+    ["unsupported", "error", "stopped"].includes(status),
+  );
+  element.title = push.lastError
+    ? `IMAP 实时收信：${push.lastError}`
+    : `IMAP 实时收信：${labels[status] || status}`;
+}
+
+async function loadAddresses() {
+  const data = await api("/api/addresses?limit=500");
+  state.addresses = data.items || [];
+  renderAddresses();
+  renderRecentAddresses();
+  return state.addresses;
+}
+
+function filteredAddresses() {
+  const query = state.addressSearch.trim().toLowerCase();
+  return state.addresses.filter((row) => {
+    if (state.addressFilter !== "all" && row.state !== state.addressFilter) {
+      return false;
+    }
+    if (!query) {
+      return true;
+    }
+    return `${row.email || ""} ${row.label || ""}`.toLowerCase().includes(query);
+  });
+}
+
+function makeCell(label, child) {
+  const cell = document.createElement("td");
+  cell.dataset.label = label;
+  if (typeof child === "string") {
+    cell.textContent = child;
+  } else if (child) {
+    cell.appendChild(child);
+  }
+  return cell;
+}
+
+
+function resetAddressLabelEditor() {
+  state.addressLabelEmail = null;
+  byId("address-label-form").reset();
+  byId("address-label-input").setCustomValidity("");
+  setText("address-label-address", "-", "-");
+}
+
+function closeAddressLabelEditor() {
+  if (state.addressLabelSaving) {
+    return;
+  }
+  const dialog = byId("address-label-dialog");
+  if (typeof dialog.close === "function" && dialog.open) {
+    dialog.close();
+  } else {
+    dialog.removeAttribute("open");
+    resetAddressLabelEditor();
+  }
+}
+
+function setAddressLabelSaving(saving, scope = null) {
+  state.addressLabelSaving = saving;
+  const form = byId("address-label-form");
+  const localButton = byId("address-label-local-button");
+  const cloudButton = byId("address-label-save-button");
+  form.setAttribute("aria-busy", String(saving));
+  byId("address-label-input").disabled = saving;
+  byId("address-label-close-button").disabled = saving;
+  byId("address-label-cancel-button").disabled = saving;
+  setBusy(localButton, saving && scope === "local");
+  setBusy(cloudButton, saving && scope === "icloud");
+  if (saving) {
+    localButton.disabled = true;
+    cloudButton.disabled = true;
+  }
+}
+
+function openAddressLabelEditor(row) {
+  state.addressLabelEmail = row.email;
+  setText("address-label-address", row.email, "-");
+  const input = byId("address-label-input");
+  input.value = row.label || "";
+  input.setCustomValidity("");
+  const dialog = byId("address-label-dialog");
+  if (typeof dialog.showModal === "function") {
+    if (!dialog.open) {
+      dialog.showModal();
+    }
+  } else {
+    dialog.setAttribute("open", "");
+  }
+  window.requestAnimationFrame(() => {
+    input.focus();
+    input.select();
+  });
+}
+
+async function saveAddressLabel(scope) {
+  const email = state.addressLabelEmail;
+  if (!email || state.addressLabelSaving) {
+    return;
+  }
+  const input = byId("address-label-input");
+  const label = input.value.trim();
+  input.setCustomValidity("");
+  if (scope === "icloud" && !label) {
+    input.setCustomValidity("同步到 iCloud 的标签不能为空");
+    input.reportValidity();
+    return;
+  }
+  let result;
+  setAddressLabelSaving(true, scope);
+  try {
+    const path = scope === "icloud"
+      ? "/api/icloud/addresses/label"
+      : "/api/addresses/label";
+    const body = scope === "icloud"
+      ? { email, label, region: state.region }
+      : { email, label };
+    result = await api(path, {
+      method: "PATCH",
+      body,
+    });
+  } catch (error) {
+    toast(
+      scope === "icloud" ? "iCloud 标签更新失败" : "本地标签更新失败",
+      error.message,
+      "error",
+    );
+    return;
+  } finally {
+    setAddressLabelSaving(false);
+  }
+
+  const row = state.addresses.find((item) => item.email === email);
+  if (row) {
+    Object.assign(row, result);
+  }
+  closeAddressLabelEditor();
+  renderAddresses();
+  renderRecentAddresses();
+  toast(
+    scope === "icloud" ? "iCloud 标签已更新" : "本地标签已更新",
+    label || "已清空标签",
+  );
+}
+
+function handleAddressLabelSave(event) {
+  event.preventDefault();
+  saveAddressLabel("icloud");
+}
+
+function handleAddressLabelLocalSave() {
+  saveAddressLabel("local");
+}
+
+function makeAddressLabelButton(row) {
+  const button = document.createElement("button");
+  button.type = "button";
+  button.className = "address-label-button";
+  button.title = `修改 ${row.email} 的标签`;
+  button.setAttribute("aria-label", button.title);
+  button.appendChild(createTextElement("span", "", row.label || "无标签"));
+  button.appendChild(makeIcon("pencil"));
+  button.addEventListener("click", () => openAddressLabelEditor(row));
+  return button;
+}
+
+async function updateAddressState(row, select, nextState) {
+  const previousState = row.state;
+  if (nextState === previousState) {
+    return;
+  }
+  if (nextState === "trash") {
+    const confirmed = await confirmAction(`将 ${row.email} 标记为废弃？`);
+    if (!confirmed) {
+      select.value = previousState;
+      return;
+    }
+  }
+  select.disabled = true;
+  try {
+    await api("/api/addresses/state", {
+      method: "PATCH",
+      body: { email: row.email, state: nextState },
+    });
+    row.state = nextState;
+    toast("状态已更新", `${row.email} · ${STATE_LABELS[nextState]}`);
+    renderAddresses();
+    renderRecentAddresses();
+    await loadStatus();
+  } catch (error) {
+    select.value = previousState;
+    toast("状态更新失败", error.message, "error");
+  } finally {
+    select.disabled = false;
+  }
+}
+
+async function deleteAddress(row, button) {
+  const cloudAddress = row.source === "icloud" || row.source === "generated";
+  const message = cloudAddress
+    ? `永久删除 ${row.email}？该地址将从 iCloud 移除，且无法撤销。`
+    : `从本地记录中删除 ${row.email}？该操作无法撤销。`;
+  if (!await confirmAction(message)) {
+    return;
+  }
+
+  button.disabled = true;
+  try {
+    const result = await api("/api/addresses", {
+      method: "DELETE",
+      body: { email: row.email, region: state.region },
+    });
+    state.addresses = state.addresses.filter((item) => item.email !== row.email);
+    toast(
+      result.scope === "icloud" ? "iCloud 地址已删除" : "本地记录已删除",
+      row.email,
+    );
+    renderAddresses();
+    renderRecentAddresses();
+    await loadStatus();
+  } catch (error) {
+    toast("删除失败", error.message, "error");
+  } finally {
+    button.disabled = false;
+  }
+}
+
+function makeAddressActions(row) {
+  const actions = document.createElement("div");
+  actions.className = "row-actions";
+  actions.appendChild(makeCopyButton(row.email, "邮箱地址"));
+  if (row.state === "trash") {
+    const deleteButton = document.createElement("button");
+    deleteButton.type = "button";
+    deleteButton.className = "copy-button delete-button";
+    deleteButton.title = "永久删除";
+    deleteButton.setAttribute("aria-label", `永久删除 ${row.email}`);
+    deleteButton.appendChild(makeIcon("trash-2"));
+    deleteButton.addEventListener("click", () => deleteAddress(row, deleteButton));
+    actions.appendChild(deleteButton);
+  }
+  return actions;
+}
+
+function renderAddresses() {
+  const body = byId("addresses-body");
+  const empty = byId("addresses-empty");
+  const rows = filteredAddresses();
+  clearElement(body);
+  empty.hidden = rows.length > 0;
+
+  rows.forEach((row) => {
+    const tableRow = document.createElement("tr");
+    const email = createTextElement("code", "cell-primary", row.email);
+    tableRow.appendChild(makeCell("邮箱地址", email));
+    tableRow.appendChild(makeCell("标签", makeAddressLabelButton(row)));
+    tableRow.appendChild(makeCell("来源", createTextElement("span", "cell-secondary", SOURCE_LABELS[row.source] || row.source || "-")));
+    tableRow.appendChild(makeCell("更新时间", createTextElement("time", "cell-secondary", formatTime(row.updated_at))));
+
+    const select = document.createElement("select");
+    select.className = "state-select";
+    select.name = "address-state";
+    select.setAttribute("aria-label", `更新 ${row.email} 的状态`);
+    Object.entries(STATE_LABELS).forEach(([value, label]) => {
+      const option = document.createElement("option");
+      option.value = value;
+      option.textContent = label;
+      select.appendChild(option);
+    });
+    select.value = row.state;
+    select.addEventListener("change", () => updateAddressState(row, select, select.value));
+    tableRow.appendChild(makeCell("状态", select));
+    tableRow.appendChild(makeCell("操作", makeAddressActions(row)));
+    body.appendChild(tableRow);
+  });
+  renderIcons(body);
+}
+
+function renderRecentAddresses() {
+  const container = byId("recent-addresses");
+  clearElement(container);
+  const rows = state.addresses.slice(0, 4);
+  if (!rows.length) {
+    container.appendChild(createTextElement("div", "empty-state compact-empty", "暂无本地地址"));
+    return;
+  }
+  rows.forEach((row) => {
+    const item = document.createElement("div");
+    item.className = "compact-row";
+    const main = document.createElement("div");
+    main.className = "compact-row-main";
+    main.appendChild(createTextElement("code", "", row.email));
+    main.appendChild(createTextElement("span", "", row.label || SOURCE_LABELS[row.source] || "无标签"));
+    item.appendChild(main);
+    item.appendChild(createTextElement("span", "state-badge", STATE_LABELS[row.state] || row.state));
+    container.appendChild(item);
+  });
+}
+
+async function loadMessages({
+  preserveSelection = false,
+  preserveExisting = false,
+} = {}) {
+  const requestId = ++state.messageLoadRequestId;
+  const previousMessages = state.messages;
+  const previousBlockedMessageIds = state.blockedMessageIds;
+  const previousSelectedMessageIds = new Set(state.selectedMessageIds);
+  const params = new URLSearchParams({ limit: "500" });
+  if (state.messageSearch) {
+    params.set("q", state.messageSearch);
+  }
+  if (state.messageFilter === "codes") {
+    params.set("codes", "true");
+  }
+  state.messageLoading = true;
+  state.messageLoadError = false;
+  if (!preserveExisting) {
+    state.messages = [];
+  }
+  if (!preserveSelection) {
+    state.selectedMessageIds.clear();
+  }
+  renderMessages();
+  renderCodes();
+  try {
+    const data = await api(`/api/messages?${params.toString()}`);
+    if (requestId !== state.messageLoadRequestId) {
+      return state.messages;
+    }
+    state.messageLoading = false;
+    state.messages = data.items || [];
+    state.blockedMessageIds = new Set(
+      state.messages
+        .filter((row) => messageOperationNeedsResolution(row))
+        .map((row) => row.id),
+    );
+    const selectableIds = new Set(
+      state.messages
+        .filter(
+          (row) => !state.blockedMessageIds.has(row.id)
+            && !messageOperationIsActive(row),
+        )
+        .map((row) => row.id),
+    );
+    state.selectedMessageIds = preserveSelection
+      ? new Set(
+        [...previousSelectedMessageIds].filter((messageId) => selectableIds.has(messageId)),
+      )
+      : new Set();
+    renderMessages();
+    renderCodes();
+    return state.messages;
+  } catch (error) {
+    if (requestId !== state.messageLoadRequestId) {
+      return state.messages;
+    }
+    state.messageLoading = false;
+    state.messageLoadError = true;
+    state.messages = preserveExisting ? previousMessages : [];
+    state.selectedMessageIds = preserveSelection
+      ? previousSelectedMessageIds
+      : new Set();
+    state.blockedMessageIds = preserveExisting
+      ? previousBlockedMessageIds
+      : new Set();
+    renderMessages();
+    renderCodes();
+    throw error;
+  }
+}
+
+async function loadRecentMessages() {
+  const requestId = ++state.recentMessageLoadRequestId;
+  const data = await api("/api/messages?limit=4&codes=true");
+  if (requestId !== state.recentMessageLoadRequestId) {
+    return state.recentMessages;
+  }
+  state.recentMessages = data.items || [];
+  renderRecentCodes();
+  return state.recentMessages;
+}
+
+function visibleMessages() {
+  return state.messageFilter === "codes"
+    ? state.messages.filter((row) => row.code)
+    : state.messages;
+}
+
+function messageIsInTrash(row) {
+  const currentFolder = String(row.folder || "").toLocaleLowerCase();
+  const trashFolder = String(state.inboxConfig.trashFolder || "Deleted Messages")
+    .toLocaleLowerCase();
+  return currentFolder === trashFolder;
+}
+
+function messageOperationIsActive(row) {
+  return Number(row.operation_lease_until || 0) > Date.now() / 1000;
+}
+
+function messageOperationNeedsResolution(row) {
+  return row.operation_action === "trash"
+    && ["copying", "copy_unknown"].includes(row.operation_state)
+    && !messageOperationIsActive(row);
+}
+
+function messageOperationHasResolutionMetadata(row) {
+  return Boolean(
+    row.operation_destination_folder
+    && row.operation_updated_at,
+  );
+}
+
+function messageSupportsAction(row, action) {
+  if (messageOperationIsActive(row) || messageOperationNeedsResolution(row)) {
+    return false;
+  }
+  if (row.operation_action && row.operation_action !== action) {
+    return false;
+  }
+  return action !== "trash" || row.operation_action === "trash" || !messageIsInTrash(row);
+}
+
+function makeMessageSelection(row) {
+  const label = document.createElement("label");
+  label.className = "message-select-control";
+  const checkbox = document.createElement("input");
+  checkbox.type = "checkbox";
+  checkbox.className = "selection-checkbox message-row-checkbox";
+  checkbox.dataset.messageId = String(row.id);
+  checkbox.checked = state.selectedMessageIds.has(row.id);
+  checkbox.disabled = state.messageBatchBusy
+    || state.inboxSyncing
+    || state.messageLoading
+    || messageOperationIsActive(row)
+    || state.blockedMessageIds.has(row.id);
+  checkbox.setAttribute(
+    "aria-label",
+    `选择邮件：${row.subject || row.sender || formatTime(row.received_at)}`,
+  );
+  checkbox.addEventListener("change", () => {
+    if (checkbox.checked) {
+      state.selectedMessageIds.add(row.id);
+    } else {
+      state.selectedMessageIds.delete(row.id);
+    }
+    updateMessageSelectionUi();
+  });
+  label.appendChild(checkbox);
+  return label;
+}
+
+function updateMessageSelectionUi() {
+  const mutationBusy = state.messageBatchBusy || state.inboxSyncing;
+  const rowBusy = mutationBusy || state.messageLoading;
+  const selectableRows = visibleMessages().filter(
+    (row) => !state.blockedMessageIds.has(row.id) && !messageOperationIsActive(row),
+  );
+  const selectedRows = selectableRows.filter((row) => state.selectedMessageIds.has(row.id));
+  const trashEligibleRows = selectedRows.filter((row) => messageSupportsAction(row, "trash"));
+  const permanentEligibleRows = selectedRows.filter(
+    (row) => messageSupportsAction(row, "permanent"),
+  );
+  document.querySelectorAll("[data-select-all-messages]").forEach((selectAll) => {
+    selectAll.checked = selectableRows.length > 0
+      && selectedRows.length === selectableRows.length;
+    selectAll.indeterminate = selectedRows.length > 0
+      && selectedRows.length < selectableRows.length;
+    selectAll.disabled = rowBusy || selectableRows.length === 0;
+  });
+  setText("selected-message-count", selectedRows.length, "0");
+  byId("message-batch-actions").hidden = selectedRows.length === 0;
+  byId("batch-trash-button").disabled = rowBusy || trashEligibleRows.length === 0;
+  byId("batch-permanent-button").disabled = rowBusy
+    || permanentEligibleRows.length === 0;
+  byId("message-search").disabled = mutationBusy;
+  byId("sync-inbox-button").disabled = rowBusy;
+  document.querySelectorAll("[data-message-filter]").forEach((button) => {
+    button.disabled = mutationBusy;
+  });
+  document.querySelectorAll(".message-row-checkbox").forEach((checkbox) => {
+    const messageId = Number(checkbox.dataset.messageId);
+    const row = state.messages.find((message) => message.id === messageId);
+    checkbox.disabled = rowBusy
+      || state.blockedMessageIds.has(messageId)
+      || (row ? messageOperationIsActive(row) : false);
+  });
+  document.querySelectorAll(".message-actions button").forEach((button) => {
+    button.disabled = rowBusy || button.dataset.operationActive === "true";
+  });
+}
+
+function toggleAllVisibleMessages(checked) {
+  if (state.messageBatchBusy || state.inboxSyncing || state.messageLoading) {
+    return;
+  }
+  visibleMessages().forEach((row) => {
+    if (state.blockedMessageIds.has(row.id) || messageOperationIsActive(row)) {
+      return;
+    }
+    if (checked) {
+      state.selectedMessageIds.add(row.id);
+    } else {
+      state.selectedMessageIds.delete(row.id);
+    }
+  });
+  renderMessages();
+}
+
+function makeMessageActionButton(icon, label, accessibleLabel, className, handler) {
+  const button = document.createElement("button");
+  button.type = "button";
+  button.className = `copy-button ${className}`;
+  button.title = label;
+  button.setAttribute("aria-label", accessibleLabel);
+  button.appendChild(makeIcon(icon));
+  button.addEventListener("click", handler);
+  return button;
+}
+
+function focusMessageAction(messageId, action) {
+  const selector = [
+    `.message-actions button[data-message-id="${messageId}"]`,
+    `[data-message-action="${action}"]`,
+  ].join("");
+  const target = document.querySelector(selector);
+  const focusTarget = target && !target.disabled
+    ? target
+    : byId("sync-inbox-button");
+  focusTarget?.focus();
+}
+
+function applyMessageDeletion(row, title) {
+  const deletedIndex = state.messages.findIndex((messageRow) => messageRow.id === row.id);
+  state.blockedMessageIds.delete(row.id);
+  state.selectedMessageIds.delete(row.id);
+  state.messages = state.messages.filter((messageRow) => messageRow.id !== row.id);
+  state.recentMessages = state.recentMessages.filter(
+    (messageRow) => messageRow.id !== row.id,
+  );
+  renderMessages();
+  renderCodes();
+  renderRecentCodes();
+  const remainingRows = [...byId("messages-body").querySelectorAll("tr")];
+  const nextRow = remainingRows[Math.min(deletedIndex, remainingRows.length - 1)];
+  (nextRow?.querySelector(".message-actions button") || byId("sync-inbox-button"))?.focus();
+  toast(title, row.subject || "(无主题)");
+  loadStatus().catch((error) => toast("状态刷新失败", error.message, "error"));
+}
+
+async function reconcileMessageDelete(row, action, error, focusAfterLoad = true) {
+  const reconcileCodes = new Set([
+    "message_not_found",
+    "message_reference_stale",
+    "message_operation_in_progress",
+    "message_operation_conflict",
+    "message_operation_unknown",
+    "message_delete_failed",
+  ]);
+  if (error.code === "message_operation_unknown") {
+    state.blockedMessageIds.add(row.id);
+    state.selectedMessageIds.delete(row.id);
+  }
+  if (!error.code || reconcileCodes.has(error.code)) {
+    try {
+      await api("/api/inbox/sync", {
+        method: "POST",
+        body: { limit: 200 },
+      });
+    } catch (_error) {
+      // The local cache is still reloaded below when IMAP is temporarily unavailable.
+    }
+  }
+
+  let messagesReloaded = false;
+  try {
+    await loadMessages({ preserveSelection: true, preserveExisting: true });
+    messagesReloaded = true;
+  } catch (_error) {
+    // Keep the current row in place if the cache cannot be reloaded.
+  }
+  try {
+    await loadStatus();
+  } catch (_error) {
+    // The delete result remains visible even if the status summary cannot refresh.
+  }
+  if (messagesReloaded && focusAfterLoad) {
+    focusMessageAction(
+      row.id,
+      error.code === "message_operation_unknown" ? "resolve" : action,
+    );
+  }
+  return messagesReloaded;
+}
+
+async function deleteMessage(row, action, actions) {
+  if (state.messageBatchBusy || state.inboxSyncing || state.messageLoading) {
+    return;
+  }
+  const subject = row.subject || "(无主题)";
+  const permanent = action === "permanent";
+  const message = permanent
+    ? `永久删除“${subject}”？该邮件将从服务器移除且无法恢复。`
+    : `确定将“${subject}”移到服务器废纸篓？`;
+  const confirmed = await confirmAction(message, permanent ? "永久删除" : "移到废纸篓");
+  if (!confirmed) {
+    return;
+  }
+
+  const buttons = [...actions.querySelectorAll("button")];
+  buttons.forEach((button) => setBusy(button, true));
+  try {
+    await api("/api/messages", {
+      method: "DELETE",
+      body: { id: row.id, action },
+    });
+    applyMessageDeletion(
+      row,
+      permanent ? "邮件已永久删除" : "邮件已移到废纸篓",
+    );
+  } catch (error) {
+    toast(permanent ? "永久删除失败" : "移动失败", error.message, "error");
+    const reconciled = await reconcileMessageDelete(row, action, error);
+    if (!reconciled) {
+      buttons.forEach((button) => setBusy(button, false));
+    }
+  }
+}
+
+async function batchDeleteMessages(action) {
+  if (state.messageBatchBusy || state.inboxSyncing || state.messageLoading) {
+    return;
+  }
+  const selectedRows = visibleMessages().filter(
+    (row) => state.selectedMessageIds.has(row.id),
+  );
+  const rows = selectedRows.filter((row) => messageSupportsAction(row, action));
+  const skippedRows = selectedRows.length - rows.length;
+  if (!rows.length) {
+    if (selectedRows.length) {
+      toast("无法执行批量操作", "所选邮件已有其他待处理操作或不适用于此操作", "error");
+    }
+    return;
+  }
+  const permanent = action === "permanent";
+  const skippedNotice = skippedRows
+    ? `，另有 ${skippedRows} 封不适用或有其他待处理操作`
+    : "";
+  const message = permanent
+    ? `永久删除选中的 ${rows.length} 封邮件？这些邮件将从服务器移除且无法恢复。`
+    : `将选中的 ${rows.length} 封邮件移到服务器废纸篓${skippedNotice}？`;
+  const confirmed = await confirmAction(
+    message,
+    permanent ? "永久删除" : "移到废纸篓",
+  );
+  if (!confirmed) {
+    return;
+  }
+
+  const batchButtons = [byId("batch-trash-button"), byId("batch-permanent-button")];
+  state.messageBatchBusy = true;
+  updateMessageSelectionUi();
+  batchButtons.forEach((button) => setBusy(button, true));
+  const completedIds = new Set();
+  let failure = null;
+  try {
+    for (const row of rows) {
+      try {
+        await api("/api/messages", {
+          method: "DELETE",
+          body: { id: row.id, action },
+        });
+        completedIds.add(row.id);
+      } catch (error) {
+        failure = { row, error };
+        break;
+      }
+    }
+
+    completedIds.forEach((messageId) => {
+      state.selectedMessageIds.delete(messageId);
+      state.blockedMessageIds.delete(messageId);
+    });
+    if (completedIds.size) {
+      state.messages = state.messages.filter((row) => !completedIds.has(row.id));
+      state.recentMessages = state.recentMessages.filter(
+        (row) => !completedIds.has(row.id),
+      );
+      renderMessages();
+      renderCodes();
+      renderRecentCodes();
+    }
+
+    if (failure) {
+      toast(
+        permanent ? "批量永久删除已停止" : "批量移动已停止",
+        `已完成 ${completedIds.size} 封；${failure.error.message}`,
+        "error",
+      );
+      await reconcileMessageDelete(failure.row, action, failure.error, false);
+    } else {
+      toast(
+        permanent ? "批量永久删除完成" : "批量移动完成",
+        `已处理 ${completedIds.size} 封邮件${skippedNotice}`,
+      );
+      loadStatus().catch((error) => toast("状态刷新失败", error.message, "error"));
+    }
+  } finally {
+    state.messageBatchBusy = false;
+    batchButtons.forEach((button) => setBusy(button, false));
+    updateMessageSelectionUi();
+    if (failure) {
+      focusMessageAction(
+        failure.row.id,
+        failure.error.code === "message_operation_unknown" ? "resolve" : action,
+      );
+    } else {
+      (byId("message-search") || byId("sync-inbox-button"))?.focus();
+    }
+  }
+}
+
+function requestMessageResolution(row) {
+  const dialog = byId("message-resolution-dialog");
+  const subject = row.subject || "(无主题)";
+  const trashFolder = row.operation_destination_folder
+    || state.inboxConfig.trashFolder
+    || "Deleted Messages";
+  setText(
+    "message-resolution-text",
+    `请先在服务器邮箱的“${trashFolder}”中检查“${subject}”，再选择检查结果。`,
+  );
+  if (!dialog || typeof dialog.showModal !== "function") {
+    toast("浏览器不支持此操作", "请使用最新版 Chrome 或 Edge", "error");
+    return Promise.resolve(null);
+  }
+  return new Promise((resolve) => {
+    dialog.addEventListener("close", () => {
+      resolve(["copied", "not_copied"].includes(dialog.returnValue)
+        ? dialog.returnValue
+        : null);
+    }, { once: true });
+    dialog.showModal();
+  });
+}
+
+async function resolveMessageMove(row, actions) {
+  if (state.messageBatchBusy || state.inboxSyncing || state.messageLoading) {
+    return;
+  }
+  if (!messageOperationHasResolutionMetadata(row)) {
+    toast("邮件状态待刷新", "同步收件箱后再处理未确认的移动", "error");
+    return;
+  }
+  const resolution = await requestMessageResolution(row);
+  if (!resolution) {
+    return;
+  }
+  const buttons = [...actions.querySelectorAll("button")];
+  buttons.forEach((button) => setBusy(button, true));
+  try {
+    await api("/api/messages/resolve", {
+      method: "POST",
+      body: {
+        id: row.id,
+        resolution,
+        destinationFolder: row.operation_destination_folder,
+        operationUpdatedAt: row.operation_updated_at,
+      },
+    });
+    applyMessageDeletion(row, "邮件已移到废纸篓");
+  } catch (error) {
+    toast("处理未确认移动失败", error.message, "error");
+    const reconciled = await reconcileMessageDelete(row, "resolve", error);
+    if (!reconciled) {
+      buttons.forEach((button) => setBusy(button, false));
+    }
+  }
+}
+
+function makeMessageActions(row) {
+  const actions = document.createElement("div");
+  actions.className = "row-actions message-actions";
+  const targetLabel = row.subject || row.sender || `邮件 ${formatTime(row.received_at)}`;
+  const blocked = state.blockedMessageIds.has(row.id);
+
+  if (messageOperationIsActive(row)) {
+    const activeButton = makeMessageActionButton(
+      "loader-circle",
+      "邮件操作处理中",
+      `“${targetLabel}”正在执行邮件操作`,
+      "resolve-message-button",
+      () => {},
+    );
+    activeButton.dataset.messageId = String(row.id);
+    activeButton.dataset.messageAction = row.operation_action || "pending";
+    activeButton.dataset.operationActive = "true";
+    activeButton.disabled = true;
+    actions.appendChild(activeButton);
+    return actions;
+  }
+
+  if (blocked) {
+    if (!messageOperationHasResolutionMetadata(row)) {
+      const refreshButton = makeMessageActionButton(
+        "refresh-cw",
+        "邮件状态待刷新",
+        `“${targetLabel}”的邮件状态待刷新`,
+        "resolve-message-button",
+        () => {},
+      );
+      refreshButton.dataset.messageId = String(row.id);
+      refreshButton.dataset.messageAction = "refresh";
+      refreshButton.dataset.operationActive = "true";
+      refreshButton.disabled = true;
+      actions.appendChild(refreshButton);
+      return actions;
+    }
+    const resolveButton = makeMessageActionButton(
+      "circle-help",
+      "处理未确认的移动",
+      `处理“${targetLabel}”未确认的移动结果`,
+      "resolve-message-button",
+      () => resolveMessageMove(row, actions),
+    );
+    resolveButton.dataset.messageId = String(row.id);
+    resolveButton.dataset.messageAction = "resolve";
+    actions.appendChild(resolveButton);
+    return actions;
+  }
+
+  if (row.operation_action === "trash" || (!row.operation_action && !messageIsInTrash(row))) {
+    const trashButton = makeMessageActionButton(
+      "archive-x",
+      "移到废纸篓",
+      `将“${targetLabel}”移到废纸篓`,
+      "trash-message-button",
+      () => deleteMessage(row, "trash", actions),
+    );
+    trashButton.dataset.messageId = String(row.id);
+    trashButton.dataset.messageAction = "trash";
+    actions.appendChild(trashButton);
+  }
+  if (!row.operation_action || row.operation_action === "permanent") {
+    const permanentButton = makeMessageActionButton(
+      "trash-2",
+      "永久删除",
+      `永久删除“${targetLabel}”`,
+      "delete-button",
+      () => deleteMessage(row, "permanent", actions),
+    );
+    permanentButton.dataset.messageId = String(row.id);
+    permanentButton.dataset.messageAction = "permanent";
+    actions.appendChild(permanentButton);
+  }
+  return actions;
+}
+
+function closeMessageDetail() {
+  state.messageDetailRequestId += 1;
+  const dialog = byId("message-detail-dialog");
+  if (typeof dialog.close === "function" && dialog.open) {
+    dialog.close();
+  } else {
+    dialog.removeAttribute("open");
+  }
+}
+
+function populateMessageDetail(row, { loading = false } = {}) {
+  setText("message-detail-title", row.subject || "(无主题)", "(无主题)");
+  setText("message-detail-sender", row.sender || "-", "-");
+  setText("message-detail-recipients", row.recipients || "-", "-");
+  setText("message-detail-address", row.hme_address || "-", "-");
+  setText("message-detail-time", formatFullTime(row.received_at), "-");
+
+  const code = row.code || "";
+  byId("message-detail-code-row").hidden = !code;
+  setText("message-detail-code", code || "-", "-");
+  byId("message-detail-copy-code").disabled = !code;
+
+  const body = loading ? "正在加载正文..." : (row.body || "(无正文)");
+  setText("message-detail-body", body, "(无正文)");
+  byId("message-detail-copy-body").disabled = loading || !row.body;
+  byId("message-detail-note").hidden = loading || row.body_complete !== false;
+}
+
+async function openMessageDetail(row) {
+  const dialog = byId("message-detail-dialog");
+  const requestId = state.messageDetailRequestId + 1;
+  state.messageDetailRequestId = requestId;
+  populateMessageDetail(row, { loading: true });
+  if (typeof dialog.showModal === "function") {
+    if (!dialog.open) {
+      dialog.showModal();
+    }
+  } else {
+    dialog.setAttribute("open", "");
+  }
+
+  try {
+    const detail = await api(`/api/messages/${encodeURIComponent(row.id)}`);
+    if (requestId !== state.messageDetailRequestId || !dialog.open) {
+      return;
+    }
+    populateMessageDetail(detail);
+  } catch (error) {
+    if (requestId !== state.messageDetailRequestId || !dialog.open) {
+      return;
+    }
+    setText("message-detail-body", `正文加载失败：${error.message}`, "正文加载失败");
+    byId("message-detail-copy-body").disabled = true;
+    byId("message-detail-note").hidden = true;
+    toast("邮件详情加载失败", error.message, "error");
+  }
+}
+
+function renderMessages() {
+  const body = byId("messages-body");
+  const empty = byId("messages-empty");
+  const rows = visibleMessages();
+  clearElement(body);
+  empty.hidden = rows.length > 0;
+  if (!rows.length) {
+    if (state.messageLoading) {
+      setText("messages-empty-title", "正在加载邮件");
+      setText("messages-empty-detail", "请稍候");
+    } else if (state.messageLoadError) {
+      setText("messages-empty-title", "邮件加载失败");
+      setText("messages-empty-detail", "检查本地服务后重试");
+    } else if (state.messageSearch) {
+      setText("messages-empty-title", "没有匹配的邮件");
+      setText("messages-empty-detail", "尝试其他发件人、主题、邮箱或正文关键词");
+    } else if (state.messageFilter === "codes") {
+      setText("messages-empty-title", "暂无验证码邮件");
+      setText("messages-empty-detail", "切换到全部邮件或同步收件箱");
+    } else {
+      setText("messages-empty-title", "本地收件箱为空");
+      setText("messages-empty-detail", "配置 IMAP 后同步邮件");
+    }
+  }
+
+  rows.forEach((row) => {
+    const tableRow = document.createElement("tr");
+    tableRow.className = "message-table-row";
+    tableRow.addEventListener("click", (event) => {
+      if (event.target.closest?.("button, input, label, a, select")) {
+        return;
+      }
+      openMessageDetail(row);
+    });
+    tableRow.appendChild(makeCell("选择", makeMessageSelection(row)));
+    tableRow.appendChild(makeCell("时间", createTextElement("time", "cell-secondary", formatTime(row.received_at))));
+    tableRow.appendChild(makeCell("隐藏邮箱", createTextElement("code", "cell-primary", row.hme_address || "-")));
+    tableRow.appendChild(makeCell("发件人", createTextElement("span", "cell-secondary", row.sender || "-")));
+
+    const subject = document.createElement("button");
+    subject.type = "button";
+    subject.className = "message-subject-button cell-primary";
+    subject.textContent = row.subject || "(无主题)";
+    subject.title = `打开邮件：${row.subject || "(无主题)"}`;
+    subject.setAttribute("aria-label", subject.title);
+    subject.addEventListener("click", (event) => {
+      event.stopPropagation();
+      openMessageDetail(row);
+    });
+    tableRow.appendChild(makeCell("主题", subject));
+
+    const codeCell = document.createElement("div");
+    if (row.code) {
+      codeCell.className = "message-code-cell";
+      codeCell.appendChild(createTextElement("code", "message-code", row.code));
+      codeCell.appendChild(makeCopyButton(row.code, "验证码"));
+    } else {
+      codeCell.textContent = "-";
+    }
+    tableRow.appendChild(makeCell("验证码", codeCell));
+    tableRow.appendChild(makeCell("操作", makeMessageActions(row)));
+    body.appendChild(tableRow);
+  });
+  renderIcons(body);
+  updateMessageSelectionUi();
+}
+
+function renderCodes() {
+  const container = byId("code-grid");
+  clearElement(container);
+  const rows = state.messages.filter((row) => row.code).slice(0, 8);
+  setText("codes-count", `${rows.length} 条`, "0 条");
+  if (!rows.length) {
+    const empty = createTextElement("div", "empty-state compact-empty", "暂无可复制验证码");
+    container.appendChild(empty);
+    return;
+  }
+  rows.forEach((row) => {
+    const item = document.createElement("article");
+    item.className = "code-item";
+    const main = document.createElement("div");
+    main.className = "code-item-main";
+    main.appendChild(createTextElement("code", "", row.code));
+    main.appendChild(createTextElement("span", "", row.subject || row.sender || "验证码邮件"));
+    item.appendChild(main);
+    item.appendChild(makeCopyButton(row.code, "验证码"));
+    container.appendChild(item);
+  });
+  renderIcons(container);
+}
+
+function renderRecentCodes() {
+  const container = byId("recent-codes");
+  clearElement(container);
+  const rows = state.recentMessages.filter((row) => row.code).slice(0, 4);
+  if (!rows.length) {
+    container.appendChild(createTextElement("div", "empty-state compact-empty", "暂无验证码"));
+    return;
+  }
+  rows.forEach((row) => {
+    const item = document.createElement("div");
+    item.className = "compact-row";
+    const main = document.createElement("div");
+    main.className = "compact-row-main";
+    main.appendChild(createTextElement("strong", "", row.subject || "验证码邮件"));
+    main.appendChild(createTextElement("span", "", row.sender || formatTime(row.received_at)));
+    item.appendChild(main);
+    const code = createTextElement("button", "text-button compact-code", row.code);
+    code.type = "button";
+    code.title = "复制验证码";
+    code.addEventListener("click", () => copyText(row.code, "验证码"));
+    item.appendChild(code);
+    container.appendChild(item);
+  });
+}
+
+function renderGenerated(result) {
+  const output = byId("generation-output");
+  clearElement(output);
+  const list = document.createElement("div");
+  list.className = "generated-list";
+  result.emails.forEach((email) => {
+    const item = document.createElement("div");
+    item.className = "generated-item";
+    item.appendChild(makeIcon("circle-check"));
+    item.appendChild(createTextElement("code", "", email));
+    item.appendChild(makeCopyButton(email, "邮箱地址"));
+    list.appendChild(item);
+  });
+  output.appendChild(list);
+  renderIcons(output);
+}
+
+async function handleGenerate(event) {
+  event.preventDefault();
+  const button = byId("generate-button");
+  const label = byId("generate-label").value.trim();
+  const count = Number.parseInt(byId("generate-count").value, 10);
+  try {
+    const result = await withBusy(button, () => api("/api/generate", {
+      method: "POST",
+      body: { label, count, region: state.region },
+    }));
+    renderGenerated(result);
+    toast("生成完成", `成功保留 ${result.generated} 个地址`);
+    if (result.failures.length) {
+      toast("部分请求失败", `${result.failures.length} 个地址未完成`, "error");
+    }
+    await Promise.all([loadStatus(), loadAddresses()]);
+  } catch (_error) {
+    // withBusy reports the error.
+  }
+}
+
+async function handleCloudSync() {
+  const button = byId("sync-icloud-button");
+  try {
+    const result = await withBusy(button, () => api("/api/icloud/sync", {
+      method: "POST",
+      body: { region: state.region },
+    }));
+    toast("iCloud 同步完成", `已处理 ${result.synced} 个地址`);
+    await Promise.all([loadStatus(), loadAddresses()]);
+  } catch (_error) {
+    // withBusy reports the error.
+  }
+}
+
+async function handleInboxSync() {
+  if (state.messageBatchBusy || state.inboxSyncing || state.messageLoading) {
+    return;
+  }
+  const button = byId("sync-inbox-button");
+  state.inboxSyncing = true;
+  updateMessageSelectionUi();
+  try {
+    const result = await withBusy(button, () => api("/api/inbox/sync", {
+      method: "POST",
+      body: { limit: 100 },
+    }));
+    state.selectedMessageIds.clear();
+    toast("收件箱同步完成", `新增 ${result.inserted} 封邮件`);
+    const refreshResults = await Promise.allSettled([
+      loadStatus(),
+      loadMessages(),
+      loadRecentMessages(),
+      loadAddresses(),
+    ]);
+    const refreshFailure = refreshResults.find((result) => result.status === "rejected");
+    if (refreshFailure) {
+      toast(
+        "同步后部分数据刷新失败",
+        refreshFailure.reason?.message || "请稍后重试",
+        "error",
+      );
+    }
+  } catch (_error) {
+    // withBusy reports the error.
+  } finally {
+    state.inboxSyncing = false;
+    updateMessageSelectionUi();
+  }
+}
+
+function parseInboxEvent(event) {
+  try {
+    return JSON.parse(event.data);
+  } catch (_error) {
+    return null;
+  }
+}
+
+function scheduleInboxPushRefresh(event) {
+  const previous = state.pendingInboxPushEvent;
+  state.pendingInboxPushEvent = {
+    ...previous,
+    ...event,
+    inserted: Number(previous?.inserted || 0) + Number(event?.inserted || 0),
+  };
+  window.clearTimeout(state.inboxPushRefreshTimer);
+  state.inboxPushRefreshTimer = window.setTimeout(refreshInboxFromPush, 180);
+}
+
+async function refreshInboxFromPush() {
+  if (state.messageBatchBusy || state.inboxSyncing || state.messageLoading) {
+    state.inboxPushRefreshTimer = window.setTimeout(refreshInboxFromPush, 800);
+    return;
+  }
+
+  const event = state.pendingInboxPushEvent;
+  state.pendingInboxPushEvent = null;
+  const results = await Promise.allSettled([
+    loadStatus(),
+    loadMessages({ preserveSelection: true, preserveExisting: true }),
+    loadRecentMessages(),
+    loadAddresses(),
+  ]);
+  const failure = results.find((result) => result.status === "rejected");
+  if (failure) {
+    toast(
+      "新邮件刷新失败",
+      failure.reason?.message || "请稍后重试",
+      "error",
+    );
+  } else if (event?.reason === "idle" && Number(event.inserted || 0) > 0) {
+    toast("收到新邮件", `已自动同步 ${event.inserted} 封邮件`);
+  }
+  if (state.pendingInboxPushEvent) {
+    window.clearTimeout(state.inboxPushRefreshTimer);
+    state.inboxPushRefreshTimer = window.setTimeout(refreshInboxFromPush, 180);
+  }
+}
+
+function connectInboxEvents() {
+  if (!("EventSource" in window)) {
+    renderInboxPushStatus({
+      status: "unsupported",
+      lastError: "当前浏览器不支持实时事件",
+    });
+    return;
+  }
+  state.inboxEventSource?.close();
+  const eventSource = new EventSource("/api/events");
+  state.inboxEventSource = eventSource;
+  eventSource.addEventListener("inbox_status", (event) => {
+    const payload = parseInboxEvent(event);
+    if (!payload) {
+      return;
+    }
+    if (state.status) {
+      state.status.inboxPush = {
+        ...(state.status.inboxPush || {}),
+        ...payload,
+      };
+    }
+    renderInboxPushStatus(payload);
+  });
+  eventSource.addEventListener("inbox_updated", (event) => {
+    const payload = parseInboxEvent(event);
+    if (payload) {
+      scheduleInboxPushRefresh(payload);
+    }
+  });
+  eventSource.onerror = () => {
+    const current = state.status?.inboxPush;
+    if (current?.status === "connected") {
+      renderInboxPushStatus({
+        ...current,
+        status: "reconnecting",
+        lastError: "页面事件通道正在重连",
+      });
+    }
+  };
+}
+
+async function handleCookieSave(event) {
+  event.preventDefault();
+  const button = byId("save-cookie-button");
+  const content = byId("cookie-content").value.trim();
+  try {
+    await withBusy(button, () => api("/api/cookie", {
+      method: "PUT",
+      body: { content, region: state.region },
+    }));
+    byId("cookie-content").value = "";
+    toast("Cookie 已保存", "本地凭据文件已更新");
+    await loadStatus();
+  } catch (_error) {
+    // withBusy reports the error.
+  }
+}
+
+async function handleCookieCapture() {
+  const button = byId("capture-cookie-button");
+  try {
+    await withBusy(button, () => api("/api/cookie/capture", {
+      method: "POST",
+      body: { region: state.region },
+    }));
+    toast("Cookie 已捕获", "浏览器凭据已保存到本机");
+    await loadStatus();
+  } catch (_error) {
+    // withBusy reports the error.
+  }
+}
+
+async function handleAccountCheck() {
+  const button = byId("check-account-button");
+  try {
+    const account = await withBusy(button, () => api("/api/account/check", {
+      method: "POST",
+      body: { region: state.region },
+    }));
+    setText("account-apple-id", account.appleId, "未知");
+    setText("account-name", account.name, "未知");
+    setText("account-region", account.region === "china" ? "中国大陆" : "全球", "-");
+    setText("account-maildomain", account.maildomain, "默认");
+    toast("账户检查完成", account.available ? "Hide My Email 可用" : "未检测到 Hide My Email 权限");
+  } catch (_error) {
+    // withBusy reports the error.
+  }
+}
+
+async function loadInboxConfig() {
+  const config = await api("/api/inbox/config");
+  state.inboxConfig = {
+    configured: Boolean(config.configured),
+    trashFolder: config.trashFolder || "Deleted Messages",
+  };
+  byId("imap-trash-folder").value = state.inboxConfig.trashFolder;
+  if (!config.configured) {
+    renderMessages();
+    return config;
+  }
+  byId("imap-host").value = config.host || "";
+  byId("imap-port").value = config.port || 993;
+  byId("imap-username").value = "";
+  byId("imap-username").placeholder = config.account || "已保存账户";
+  byId("imap-folder").value = config.folder || "INBOX";
+  byId("imap-ssl").checked = Boolean(config.useSsl);
+  renderMessages();
+  return config;
+}
+
+async function handleInboxConfigSave(event) {
+  event.preventDefault();
+  const button = byId("save-inbox-button");
+  const body = {
+    host: byId("imap-host").value.trim(),
+    port: Number.parseInt(byId("imap-port").value, 10),
+    username: byId("imap-username").value.trim(),
+    password: byId("imap-password").value,
+    folder: byId("imap-folder").value.trim(),
+    trashFolder: byId("imap-trash-folder").value.trim(),
+    useSsl: byId("imap-ssl").checked,
+  };
+  try {
+    await withBusy(button, () => api("/api/inbox/config", { method: "PUT", body }));
+    byId("imap-password").value = "";
+    toast("IMAP 已保存", "本地收件台配置已更新");
+    await Promise.all([loadStatus(), loadInboxConfig()]);
+  } catch (_error) {
+    // withBusy reports the error.
+  }
+}
+
+function updateComposeAvailability() {
+  const config = state.smtpConfig || { configured: false };
+  setText("compose-sender-account", config.account, "未配置");
+  document.querySelectorAll("[data-open-compose]").forEach((button) => {
+    button.title = config.configured ? "写邮件" : "请先配置 SMTP";
+  });
+}
+
+async function loadSmtpConfig() {
+  const config = await api("/api/smtp/config");
+  state.smtpConfig = config;
+  if (config.configured) {
+    byId("smtp-host").value = config.host || "smtp.mail.me.com";
+    byId("smtp-port").value = config.port || 587;
+    byId("smtp-username").value = "";
+    byId("smtp-username").placeholder = config.account || "已保存账户";
+    byId("smtp-security").value = config.security || "starttls";
+  } else {
+    byId("smtp-host").value ||= "smtp.mail.me.com";
+    byId("smtp-port").value ||= "587";
+    byId("smtp-security").value ||= "starttls";
+  }
+  updateComposeAvailability();
+  return config;
+}
+
+function smtpConfigFormBody() {
+  return {
+    host: byId("smtp-host").value.trim(),
+    port: Number.parseInt(byId("smtp-port").value, 10),
+    username: byId("smtp-username").value.trim(),
+    password: byId("smtp-password").value,
+    security: byId("smtp-security").value,
+  };
+}
+
+async function handleSmtpConfigSave(event) {
+  event.preventDefault();
+  const button = byId("save-smtp-button");
+  const body = smtpConfigFormBody();
+  try {
+    await withBusy(button, () => api("/api/smtp/config", { method: "PUT", body }));
+    byId("smtp-password").value = "";
+    toast("SMTP 已保存", "本地发件配置已更新");
+    await Promise.all([loadStatus(), loadSmtpConfig()]);
+  } catch (_error) {
+    // withBusy reports the error.
+  }
+}
+
+async function handleSmtpCheck() {
+  if (!byId("smtp-config-form").reportValidity()) {
+    return;
+  }
+  const button = byId("check-smtp-button");
+  try {
+    await withBusy(button, () => api("/api/smtp/check", {
+      method: "POST",
+      body: smtpConfigFormBody(),
+    }));
+    toast("SMTP 连接正常", "账户认证已通过");
+  } catch (_error) {
+    // withBusy reports the error.
+  }
+}
+
+function openCompose() {
+  if (!state.smtpConfig?.configured) {
+    setView("settings");
+    toast("SMTP 尚未配置", "保存发件账户后即可写邮件", "error");
+    window.setTimeout(() => {
+      byId("smtp-settings-title").closest(".settings-section").scrollIntoView({
+        behavior: "smooth",
+        block: "start",
+      });
+      byId("smtp-host").focus({ preventScroll: true });
+    }, 0);
+    return;
+  }
+  updateComposeAvailability();
+  const dialog = byId("compose-dialog");
+  if (typeof dialog.showModal === "function") {
+    dialog.showModal();
+  } else {
+    dialog.setAttribute("open", "");
+  }
+  byId("smtp-to").focus();
+}
+
+function closeCompose() {
+  if (state.smtpSending) {
+    return;
+  }
+  const dialog = byId("compose-dialog");
+  if (typeof dialog.close === "function") {
+    dialog.close();
+  } else {
+    dialog.removeAttribute("open");
+  }
+}
+
+function setComposeSending(sending) {
+  state.smtpSending = sending;
+  const form = byId("compose-form");
+  form.setAttribute("aria-busy", String(sending));
+  form.querySelectorAll("input, textarea, button").forEach((control) => {
+    control.disabled = sending;
+  });
+  byId("send-email-button").classList.toggle("is-loading", sending);
+}
+
+async function handleSmtpSend(event) {
+  event.preventDefault();
+  const body = {
+    to: byId("smtp-to").value.trim(),
+    cc: byId("smtp-cc").value.trim(),
+    bcc: byId("smtp-bcc").value.trim(),
+    subject: byId("smtp-subject").value.trim(),
+    body: byId("smtp-body").value,
+  };
+  const requestId = ++state.smtpSendRequestId;
+  let result;
+  setComposeSending(true);
+  try {
+    result = await api("/api/smtp/send", {
+      method: "POST",
+      body,
+    });
+  } catch (error) {
+    toast("操作未完成", error.message, "error");
+    return;
+  } finally {
+    if (requestId === state.smtpSendRequestId) {
+      setComposeSending(false);
+    }
+  }
+  if (requestId !== state.smtpSendRequestId) {
+    return;
+  }
+  if (result.rejected) {
+    const rejected = Array.isArray(result.rejectedAddresses)
+      ? result.rejectedAddresses
+      : [];
+    const listed = rejected.slice(0, 3).join("、");
+    const remainder = rejected.length > 3 ? ` 等 ${rejected.length} 个地址` : "";
+    const detail = listed
+      ? `未接受：${listed}${remainder}`
+      : `${result.rejected} 个地址未被 SMTP 接受`;
+    toast(
+      "邮件部分发送成功",
+      `已接受 ${result.accepted} 个地址；${detail}。草稿已保留`,
+      "error",
+    );
+    return;
+  }
+  byId("compose-form").reset();
+  closeCompose();
+  toast("邮件已提交", `SMTP 已接受 ${result.accepted} 个收件地址`);
+}
+
+function handleSmtpSecurityChange() {
+  const security = byId("smtp-security").value;
+  const port = byId("smtp-port");
+  if (security === "ssl" && Number(port.value) === 587) {
+    port.value = "465";
+  } else if (security === "starttls" && Number(port.value) === 465) {
+    port.value = "587";
+  }
+}
+
+async function handleExport() {
+  const button = byId("export-button");
+  try {
+    const result = await withBusy(button, () => api("/api/export", {
+      method: "POST",
+      body: {},
+    }));
+    result.files.forEach((file, index) => {
+      window.setTimeout(() => {
+        const link = document.createElement("a");
+        link.href = file.url;
+        link.download = file.filename;
+        document.body.appendChild(link);
+        link.click();
+        link.remove();
+      }, index * 180);
+    });
+    toast("导出完成", "地址与邮件 CSV 已生成");
+  } catch (_error) {
+    // withBusy reports the error.
+  }
+}
+
+function confirmAction(message, confirmLabel = "确认") {
+  const dialog = byId("confirm-dialog");
+  setText("confirm-message", message, "确认继续此操作？");
+  setText("confirm-submit-button", confirmLabel, "确认");
+  if (!dialog || typeof dialog.showModal !== "function") {
+    return Promise.resolve(window.confirm(message));
+  }
+  return new Promise((resolve) => {
+    dialog.addEventListener("close", () => resolve(dialog.returnValue === "confirm"), { once: true });
+    dialog.showModal();
+  });
+}
+
+function bindNavigation() {
+  document.querySelectorAll("[data-view]").forEach((button) => {
+    button.addEventListener("click", () => setView(button.dataset.view));
+  });
+  document.querySelectorAll("[data-go-view]").forEach((button) => {
+    button.addEventListener("click", () => setView(button.dataset.goView));
+  });
+}
+
+function bindFilters() {
+  document.querySelectorAll("[data-state]").forEach((button) => {
+    button.addEventListener("click", () => {
+      state.addressFilter = button.dataset.state;
+      document.querySelectorAll("[data-state]").forEach((item) => {
+        item.setAttribute("aria-pressed", String(item === button));
+      });
+      renderAddresses();
+    });
+  });
+  byId("address-search").addEventListener("input", (event) => {
+    state.addressSearch = event.target.value;
+    renderAddresses();
+  });
+  document.querySelectorAll("[data-message-filter]").forEach((button) => {
+    button.addEventListener("click", () => {
+      if (state.messageBatchBusy || state.inboxSyncing) {
+        return;
+      }
+      state.messageFilter = button.dataset.messageFilter;
+      state.selectedMessageIds.clear();
+      document.querySelectorAll("[data-message-filter]").forEach((item) => {
+        item.setAttribute("aria-pressed", String(item === button));
+      });
+      window.clearTimeout(state.messageSearchTimer);
+      loadMessages().catch((error) => toast("邮件筛选失败", error.message, "error"));
+    });
+  });
+  byId("message-search").addEventListener("input", (event) => {
+    state.messageSearch = event.target.value.trim();
+    state.messageLoadRequestId += 1;
+    state.messageLoading = true;
+    state.messageLoadError = false;
+    state.messages = [];
+    state.selectedMessageIds.clear();
+    state.blockedMessageIds.clear();
+    renderMessages();
+    renderCodes();
+    window.clearTimeout(state.messageSearchTimer);
+    state.messageSearchTimer = window.setTimeout(() => {
+      loadMessages().catch((error) => toast("邮件搜索失败", error.message, "error"));
+    }, 250);
+  });
+}
+
+function bindActions() {
+  byId("generate-form").addEventListener("submit", handleGenerate);
+  byId("sync-icloud-button").addEventListener("click", handleCloudSync);
+  byId("sync-inbox-button").addEventListener("click", handleInboxSync);
+  document.querySelectorAll("[data-select-all-messages]").forEach((selectAll) => {
+    selectAll.addEventListener("change", (event) => {
+      toggleAllVisibleMessages(event.target.checked);
+    });
+  });
+  byId("batch-trash-button").addEventListener("click", () => {
+    batchDeleteMessages("trash");
+  });
+  byId("batch-permanent-button").addEventListener("click", () => {
+    batchDeleteMessages("permanent");
+  });
+  byId("cookie-form").addEventListener("submit", handleCookieSave);
+  byId("capture-cookie-button").addEventListener("click", handleCookieCapture);
+  byId("check-account-button").addEventListener("click", handleAccountCheck);
+  byId("address-label-form").addEventListener("submit", handleAddressLabelSave);
+  byId("address-label-local-button").addEventListener("click", handleAddressLabelLocalSave);
+  byId("address-label-close-button").addEventListener("click", closeAddressLabelEditor);
+  byId("address-label-cancel-button").addEventListener("click", closeAddressLabelEditor);
+  byId("address-label-dialog").addEventListener("cancel", (event) => {
+    if (state.addressLabelSaving) {
+      event.preventDefault();
+    }
+  });
+  byId("address-label-dialog").addEventListener("close", resetAddressLabelEditor);
+  byId("inbox-config-form").addEventListener("submit", handleInboxConfigSave);
+  byId("smtp-config-form").addEventListener("submit", handleSmtpConfigSave);
+  byId("check-smtp-button").addEventListener("click", handleSmtpCheck);
+  byId("smtp-security").addEventListener("change", handleSmtpSecurityChange);
+  byId("compose-form").addEventListener("submit", handleSmtpSend);
+  byId("compose-close-button").addEventListener("click", closeCompose);
+  byId("compose-cancel-button").addEventListener("click", closeCompose);
+  byId("compose-dialog").addEventListener("cancel", (event) => {
+    if (state.smtpSending) {
+      event.preventDefault();
+    }
+  });
+  byId("message-detail-close-button").addEventListener("click", closeMessageDetail);
+  byId("message-detail-dialog").addEventListener("close", () => {
+    state.messageDetailRequestId += 1;
+  });
+  byId("message-detail-copy-code").addEventListener("click", () => {
+    copyText(byId("message-detail-code").textContent, "验证码");
+  });
+  byId("message-detail-copy-body").addEventListener("click", () => {
+    copyText(byId("message-detail-body").textContent, "邮件正文");
+  });
+  document.querySelectorAll("[data-open-compose]").forEach((button) => {
+    button.addEventListener("click", openCompose);
+  });
+  byId("export-button").addEventListener("click", handleExport);
+  byId("theme-toggle").addEventListener("click", () => {
+    applyTheme(document.documentElement.dataset.theme === "dark" ? "light" : "dark");
+  });
+  document.querySelectorAll("[data-region]").forEach((button) => {
+    button.addEventListener("click", () => applyRegion(button.dataset.region));
+  });
+}
+
+async function initialize() {
+  try {
+    applyTheme(initialTheme());
+    applyRegion(state.region);
+    bindNavigation();
+    bindFilters();
+    bindActions();
+    renderIcons();
+
+    const results = await Promise.allSettled([
+      loadStatus(),
+      loadAddresses(),
+      loadMessages(),
+      loadRecentMessages(),
+      loadInboxConfig(),
+      loadSmtpConfig(),
+    ]);
+    const failure = results.find((result) => result.status === "rejected");
+    if (failure) {
+      byId("service-status").classList.remove("is-ready");
+      byId("service-status").querySelector("span:last-child").textContent = "本地服务异常";
+      toast("初始化未完成", failure.reason.message, "error");
+    }
+    connectInboxEvents();
+  } finally {
+    document.documentElement.classList.remove("app-loading");
+  }
+}
+
+document.addEventListener("DOMContentLoaded", initialize);
+window.addEventListener("beforeunload", () => state.inboxEventSource?.close());

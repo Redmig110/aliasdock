@@ -1,7 +1,7 @@
 [project]
-name = "hidemyemail_generator"
+name = "aliasdock"
 version = "2.0.0"
-description = "Generate and manage iCloud Hide My Email addresses"
+description = "Local-first web console for iCloud Hide My Email aliases and mail"
 readme = "README.md"
 requires-python = ">=3.12"
 dependencies = [
@@ -18,7 +18,9 @@ authors = [
 license = { text = "MIT" }
 
 [project.scripts]
+aliasdock = "hidemyemail_generator.web:main"
 hidemyemail = "hidemyemail_generator.main:cli"
+hidemyemail-web = "hidemyemail_generator.web:main"
 
 [project.optional-dependencies]
 capture = [
@@ -28,6 +30,9 @@ capture = [
 [build-system]
 requires = ["hatchling"]
 build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/hidemyemail_generator"]
 
 [dependency-groups]
 dev = [

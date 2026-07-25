@@ -1,0 +1,673 @@
+<!doctype html>
+<html class="app-loading" lang="zh-CN" data-theme="light">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="description" content="AliasDock：本地运行的 iCloud 隐藏邮箱、收发件与验证码管理面板。">
+    <meta name="color-scheme" content="light dark">
+    <meta name="theme-color" content="#f4f6f8">
+    <title>AliasDock | 本地控制台</title>
+    <link rel="icon" href="/assets/favicon.svg" type="image/svg+xml">
+    <link rel="stylesheet" href="/assets/app.css?v=2.0.0-23">
+    <script src="/assets/vendor/lucide.min.js" defer></script>
+    <script src="/assets/app.js?v=2.0.0-23" defer></script>
+  </head>
+  <body>
+    <a class="skip-link" href="#main-content">跳到主要内容</a>
+
+    <div class="app-shell">
+      <aside class="sidebar" aria-label="主要导航">
+        <div class="brand-lockup">
+          <span class="brand-mark" aria-hidden="true">
+            <i data-lucide="shield-check"></i>
+          </span>
+          <span class="brand-copy">
+            <strong>AliasDock</strong>
+            <small>iCloud Alias Console</small>
+          </span>
+        </div>
+
+        <nav class="primary-nav" aria-label="控制台视图">
+          <button class="nav-item is-active" type="button" data-view="dashboard" aria-label="概览" title="概览" aria-current="page">
+            <i data-lucide="layout-dashboard" aria-hidden="true"></i>
+            <span>概览</span>
+          </button>
+          <button class="nav-item" type="button" data-view="addresses" aria-label="地址" title="地址">
+            <i data-lucide="at-sign" aria-hidden="true"></i>
+            <span>地址</span>
+          </button>
+          <button class="nav-item" type="button" data-view="inbox" aria-label="收件台" title="收件台">
+            <i data-lucide="inbox" aria-hidden="true"></i>
+            <span>收件台</span>
+          </button>
+          <button class="nav-item" type="button" data-view="settings" aria-label="设置" title="设置">
+            <i data-lucide="settings-2" aria-hidden="true"></i>
+            <span>设置</span>
+          </button>
+        </nav>
+
+        <div class="sidebar-footer">
+          <div class="locality-note">
+            <i data-lucide="lock-keyhole" aria-hidden="true"></i>
+            <div>
+              <strong>本地数据</strong>
+              <span>凭据与邮件保留在此设备</span>
+            </div>
+          </div>
+          <button class="icon-button sidebar-theme-button" id="theme-toggle" type="button" title="切换到深色模式" aria-label="切换为深色">
+            <i data-lucide="moon" aria-hidden="true"></i>
+            <span id="theme-toggle-label">切换为深色</span>
+          </button>
+        </div>
+      </aside>
+
+      <main class="main-shell" id="main-content" tabindex="-1">
+        <header class="topbar">
+          <div class="page-heading">
+            <p id="view-eyebrow">AliasDock</p>
+            <h1 id="view-title">概览</h1>
+          </div>
+          <div class="topbar-actions">
+            <div class="segmented-control region-control" aria-label="iCloud 区域">
+              <button type="button" data-region="global" aria-pressed="true">全球</button>
+              <button type="button" data-region="china" aria-pressed="false">中国大陆</button>
+            </div>
+            <span class="service-status is-ready" id="service-status">
+              <span class="status-dot" aria-hidden="true"></span>
+              <span>本地服务在线</span>
+            </span>
+          </div>
+        </header>
+
+        <div class="page-content">
+          <section class="view-panel" data-view-panel="dashboard" aria-labelledby="view-title">
+            <div class="setup-banner" id="cookie-banner" hidden>
+              <div class="setup-banner-copy">
+                <i data-lucide="key-round" aria-hidden="true"></i>
+                <div>
+                  <strong>iCloud Cookie 尚未配置</strong>
+                  <span>生成与云端同步当前不可用</span>
+                </div>
+              </div>
+              <button class="button button-secondary" type="button" data-go-view="settings">
+                <i data-lucide="settings-2" aria-hidden="true"></i>
+                <span>打开设置</span>
+              </button>
+            </div>
+
+            <section class="metric-band" aria-label="本地状态概览">
+              <article class="metric-cell">
+                <div class="metric-icon metric-icon-blue"><i data-lucide="at-sign" aria-hidden="true"></i></div>
+                <div>
+                  <span>全部地址</span>
+                  <strong id="metric-addresses">0</strong>
+                </div>
+              </article>
+              <article class="metric-cell">
+                <div class="metric-icon metric-icon-green"><i data-lucide="circle-check" aria-hidden="true"></i></div>
+                <div>
+                  <span>可用地址</span>
+                  <strong id="metric-unused">0</strong>
+                </div>
+              </article>
+              <article class="metric-cell">
+                <div class="metric-icon metric-icon-violet"><i data-lucide="mail" aria-hidden="true"></i></div>
+                <div>
+                  <span>本地邮件</span>
+                  <strong id="metric-messages">0</strong>
+                </div>
+              </article>
+              <article class="metric-cell">
+                <div class="metric-icon metric-icon-amber"><i data-lucide="key-round" aria-hidden="true"></i></div>
+                <div>
+                  <span>验证码</span>
+                  <strong id="metric-codes">0</strong>
+                </div>
+              </article>
+            </section>
+
+            <section class="tool-panel generator-panel" aria-labelledby="generator-title">
+              <div class="section-heading">
+                <div>
+                  <span class="section-kicker">QUICK CREATE</span>
+                  <h2 id="generator-title">生成隐藏邮箱</h2>
+                </div>
+                <span class="account-chip" id="cookie-state-chip">
+                  <i data-lucide="key-round" aria-hidden="true"></i>
+                  <span>Cookie 未配置</span>
+                </span>
+              </div>
+
+              <div class="generator-layout">
+                <form class="generator-form" id="generate-form">
+                  <label class="field field-grow" for="generate-label">
+                    <span>标签</span>
+                    <input id="generate-label" name="label" type="text" maxlength="160" autocomplete="off" placeholder="例如：product-signup" required>
+                  </label>
+                  <label class="field field-count" for="generate-count">
+                    <span>数量</span>
+                    <input id="generate-count" name="count" type="number" min="1" max="50" value="1" inputmode="numeric" required>
+                  </label>
+                  <button class="button button-primary generate-button" id="generate-button" type="submit">
+                    <i data-lucide="plus" aria-hidden="true"></i>
+                    <span>生成并保留</span>
+                  </button>
+                </form>
+
+                <div class="generation-output" id="generation-output" aria-live="polite">
+                  <div class="empty-state compact-empty">
+                    <i data-lucide="mail-plus" aria-hidden="true"></i>
+                    <strong>等待生成</strong>
+                    <span>新地址将出现在这里</span>
+                  </div>
+                </div>
+              </div>
+            </section>
+
+            <div class="dashboard-split">
+              <section class="data-section" aria-labelledby="recent-addresses-title">
+                <div class="section-heading compact-heading">
+                  <div>
+                    <span class="section-kicker">RECENT</span>
+                    <h2 id="recent-addresses-title">最近地址</h2>
+                  </div>
+                  <button class="text-button" type="button" data-go-view="addresses">
+                    查看全部
+                    <i data-lucide="arrow-right" aria-hidden="true"></i>
+                  </button>
+                </div>
+                <div class="compact-list" id="recent-addresses">
+                  <div class="skeleton-line"></div>
+                  <div class="skeleton-line"></div>
+                  <div class="skeleton-line"></div>
+                </div>
+              </section>
+
+              <section class="data-section" aria-labelledby="recent-codes-title">
+                <div class="section-heading compact-heading">
+                  <div>
+                    <span class="section-kicker">INBOX</span>
+                    <h2 id="recent-codes-title">最近验证码</h2>
+                  </div>
+                  <button class="text-button" type="button" data-go-view="inbox">
+                    打开收件台
+                    <i data-lucide="arrow-right" aria-hidden="true"></i>
+                  </button>
+                </div>
+                <div class="compact-list" id="recent-codes">
+                  <div class="skeleton-line"></div>
+                  <div class="skeleton-line"></div>
+                  <div class="skeleton-line"></div>
+                </div>
+              </section>
+            </div>
+          </section>
+
+          <section class="view-panel" data-view-panel="addresses" aria-labelledby="view-title" hidden>
+            <div class="view-toolbar">
+              <div class="segmented-control state-filter" aria-label="地址状态筛选">
+                <button type="button" data-state="all" aria-pressed="true">全部</button>
+                <button type="button" data-state="unused" aria-pressed="false">可用</button>
+                <button type="button" data-state="used" aria-pressed="false">已用</button>
+                <button type="button" data-state="trash" aria-pressed="false">废弃</button>
+              </div>
+              <div class="toolbar-cluster">
+                <label class="search-field" for="address-search">
+                  <i data-lucide="search" aria-hidden="true"></i>
+                  <span class="sr-only">搜索地址或标签</span>
+                  <input id="address-search" type="search" placeholder="搜索地址或标签" autocomplete="off">
+                </label>
+                <button class="button button-secondary" id="sync-icloud-button" type="button">
+                  <i data-lucide="cloud-sync" aria-hidden="true"></i>
+                  <span>同步 iCloud</span>
+                </button>
+                <button class="button button-secondary" id="export-button" type="button">
+                  <i data-lucide="download" aria-hidden="true"></i>
+                  <span>导出 CSV</span>
+                </button>
+              </div>
+            </div>
+
+            <div class="table-surface addresses-table-surface">
+              <table class="data-table" aria-label="隐藏邮箱地址">
+                <thead>
+                  <tr>
+                    <th scope="col">邮箱地址</th>
+                    <th scope="col">标签</th>
+                    <th scope="col">来源</th>
+                    <th scope="col">更新时间</th>
+                    <th scope="col">状态</th>
+                    <th scope="col"><span class="sr-only">操作</span></th>
+                  </tr>
+                </thead>
+                <tbody id="addresses-body"></tbody>
+              </table>
+              <div class="table-empty" id="addresses-empty" hidden>
+                <i data-lucide="at-sign" aria-hidden="true"></i>
+                <strong>没有匹配的地址</strong>
+                <span>调整筛选条件或先生成一个地址</span>
+              </div>
+            </div>
+          </section>
+
+          <section class="view-panel" data-view-panel="inbox" aria-labelledby="view-title" hidden>
+            <div class="view-toolbar">
+              <div class="toolbar-cluster inbox-filter-tools">
+                <div class="segmented-control message-filter" aria-label="邮件筛选">
+                  <button type="button" data-message-filter="all" aria-pressed="true">全部邮件</button>
+                  <button type="button" data-message-filter="codes" aria-pressed="false">仅验证码</button>
+                </div>
+                <label class="search-field message-search-field" for="message-search">
+                  <i data-lucide="search" aria-hidden="true"></i>
+                  <input id="message-search" type="search" maxlength="200" autocomplete="off" aria-label="搜索邮件" placeholder="搜索发件人、主题或邮箱">
+                </label>
+              </div>
+              <div class="toolbar-cluster inbox-actions">
+                <span class="service-status inbox-push-status" id="inbox-push-status" role="status" aria-live="polite" title="正在连接 IMAP 实时收信">
+                  <span class="status-dot" aria-hidden="true"></span>
+                  <span>连接中</span>
+                </span>
+                <button class="button button-secondary" type="button" data-go-view="settings">
+                  <i data-lucide="server-cog" aria-hidden="true"></i>
+                  <span>邮件设置</span>
+                </button>
+                <button class="button button-secondary" id="sync-inbox-button" type="button">
+                  <i data-lucide="refresh-cw" aria-hidden="true"></i>
+                  <span>同步收件箱</span>
+                </button>
+                <button class="button button-primary" id="open-compose-button" type="button" data-open-compose>
+                  <i data-lucide="square-pen" aria-hidden="true"></i>
+                  <span>写邮件</span>
+                </button>
+              </div>
+            </div>
+
+            <div class="message-batch-bar" id="message-batch-actions" hidden aria-live="polite">
+              <span>已选择 <strong id="selected-message-count">0</strong> 封邮件</span>
+              <div class="message-batch-buttons">
+                <button class="button button-secondary" id="batch-trash-button" type="button">
+                  <i data-lucide="archive-x" aria-hidden="true"></i>
+                  <span>移到废纸篓</span>
+                </button>
+                <button class="button button-danger" id="batch-permanent-button" type="button">
+                  <i data-lucide="trash-2" aria-hidden="true"></i>
+                  <span>永久删除</span>
+                </button>
+              </div>
+            </div>
+
+            <section class="code-strip" aria-labelledby="codes-strip-title">
+              <div class="section-heading compact-heading">
+                <div>
+                  <span class="section-kicker">LATEST CODES</span>
+                  <h2 id="codes-strip-title">可复制验证码</h2>
+                </div>
+                <span class="meta-count" id="codes-count">0 条</span>
+              </div>
+              <div class="code-grid" id="code-grid"></div>
+            </section>
+
+            <label class="mobile-message-select-all" for="select-all-messages-mobile">
+              <input class="selection-checkbox" id="select-all-messages-mobile" type="checkbox" data-select-all-messages>
+              <span>全选当前结果</span>
+            </label>
+
+            <div class="table-surface inbox-table-surface">
+              <table class="data-table" aria-label="本地收件箱邮件">
+                <thead>
+                  <tr>
+                    <th class="selection-column" scope="col">
+                      <label class="message-select-control">
+                        <input class="selection-checkbox" id="select-all-messages" type="checkbox" data-select-all-messages aria-label="选择当前结果中的全部邮件">
+                      </label>
+                    </th>
+                    <th scope="col">时间</th>
+                    <th scope="col">隐藏邮箱</th>
+                    <th scope="col">发件人</th>
+                    <th scope="col">主题</th>
+                    <th scope="col">验证码</th>
+                    <th scope="col">操作</th>
+                  </tr>
+                </thead>
+                <tbody id="messages-body"></tbody>
+              </table>
+              <div class="table-empty" id="messages-empty" hidden>
+                <i data-lucide="inbox" aria-hidden="true"></i>
+                <strong id="messages-empty-title">本地收件箱为空</strong>
+                <span id="messages-empty-detail">配置 IMAP 后同步邮件</span>
+              </div>
+            </div>
+          </section>
+
+          <section class="view-panel" data-view-panel="settings" aria-labelledby="view-title" hidden>
+            <div class="settings-grid">
+              <section class="settings-section settings-section-icloud" aria-labelledby="icloud-settings-title">
+                <div class="section-heading">
+                  <div>
+                    <span class="section-kicker">ICLOUD ACCESS</span>
+                    <h2 id="icloud-settings-title">iCloud 凭据</h2>
+                  </div>
+                  <span class="settings-status" id="settings-cookie-status">未配置</span>
+                </div>
+
+                <form class="stacked-form" id="cookie-form">
+                  <label class="field" for="cookie-content">
+                    <span>Cookie 或 cURL 内容</span>
+                    <textarea id="cookie-content" name="content" rows="7" spellcheck="false" autocomplete="off" placeholder="Cookie: X-APPLE-WEBAUTH-USER=..."></textarea>
+                  </label>
+                  <div class="form-actions">
+                    <button class="button button-primary" id="save-cookie-button" type="submit">
+                      <i data-lucide="save" aria-hidden="true"></i>
+                      <span>保存 Cookie</span>
+                    </button>
+                    <button class="button button-secondary" id="capture-cookie-button" type="button">
+                      <i data-lucide="scan-line" aria-hidden="true"></i>
+                      <span>浏览器获取</span>
+                    </button>
+                    <button class="button button-ghost" id="check-account-button" type="button">
+                      <i data-lucide="badge-check" aria-hidden="true"></i>
+                      <span>检查账户</span>
+                    </button>
+                  </div>
+                </form>
+
+                <dl class="account-details" id="account-details">
+                  <div><dt>Apple ID</dt><dd id="account-apple-id">尚未检查</dd></div>
+                  <div><dt>名称</dt><dd id="account-name">-</dd></div>
+                  <div><dt>区域</dt><dd id="account-region">-</dd></div>
+                  <div><dt>Maildomain</dt><dd id="account-maildomain">-</dd></div>
+                </dl>
+              </section>
+
+              <section class="settings-section settings-section-imap" aria-labelledby="imap-settings-title">
+                <div class="section-heading">
+                  <div>
+                    <span class="section-kicker">LOCAL INBOX</span>
+                    <h2 id="imap-settings-title">IMAP 收件台</h2>
+                  </div>
+                  <span class="settings-status" id="settings-inbox-status">未配置</span>
+                </div>
+
+                <form class="stacked-form imap-settings-form" id="inbox-config-form">
+                  <div class="form-row form-row-host form-span-all">
+                    <label class="field field-grow" for="imap-host">
+                      <span>IMAP 主机</span>
+                      <input id="imap-host" name="host" type="text" maxlength="255" placeholder="imap.example.com" required>
+                    </label>
+                    <label class="field field-port" for="imap-port">
+                      <span>端口</span>
+                      <input id="imap-port" name="port" type="number" min="1" max="65535" value="993" inputmode="numeric" required>
+                    </label>
+                  </div>
+                  <label class="field" for="imap-username">
+                    <span>邮箱账户</span>
+                    <input id="imap-username" name="username" type="email" maxlength="320" autocomplete="username">
+                  </label>
+                  <label class="field" for="imap-password">
+                    <span>密码或应用专用密码</span>
+                    <input id="imap-password" name="password" type="password" maxlength="4096" autocomplete="current-password" placeholder="留空则保留已保存密码">
+                  </label>
+                  <div class="form-row form-span-all">
+                    <label class="field field-grow" for="imap-folder">
+                      <span>文件夹</span>
+                      <input id="imap-folder" name="folder" type="text" maxlength="255" value="INBOX" required>
+                    </label>
+                    <label class="field field-switch" for="imap-ssl">
+                      <span>连接安全</span>
+                      <span class="toggle-field">
+                        <span>SSL</span>
+                        <input id="imap-ssl" name="useSsl" type="checkbox" checked>
+                        <span class="toggle-control" aria-hidden="true"></span>
+                      </span>
+                    </label>
+                  </div>
+                  <label class="field form-span-all" for="imap-trash-folder">
+                    <span>废纸篓文件夹</span>
+                    <input id="imap-trash-folder" name="trashFolder" type="text" maxlength="255" value="Deleted Messages" required>
+                  </label>
+                  <div class="form-actions form-span-all">
+                    <button class="button button-primary" id="save-inbox-button" type="submit">
+                      <i data-lucide="save" aria-hidden="true"></i>
+                      <span>保存 IMAP</span>
+                    </button>
+                    <button class="button button-secondary" type="button" data-go-view="inbox">
+                      <i data-lucide="inbox" aria-hidden="true"></i>
+                      <span>打开收件台</span>
+                    </button>
+                  </div>
+                </form>
+              </section>
+
+              <section class="settings-section settings-section-smtp" aria-labelledby="smtp-settings-title">
+                <div class="section-heading">
+                  <div>
+                    <span class="section-kicker">OUTBOUND MAIL</span>
+                    <h2 id="smtp-settings-title">SMTP 发件</h2>
+                  </div>
+                  <span class="settings-status" id="settings-smtp-status">未配置</span>
+                </div>
+
+                <form class="stacked-form settings-form-grid" id="smtp-config-form">
+                  <div class="form-row form-row-host">
+                    <label class="field field-grow" for="smtp-host">
+                      <span>SMTP 主机</span>
+                      <input id="smtp-host" name="host" type="text" maxlength="255" value="smtp.mail.me.com" required>
+                    </label>
+                    <label class="field field-port" for="smtp-port">
+                      <span>端口</span>
+                      <input id="smtp-port" name="port" type="number" min="1" max="65535" value="587" inputmode="numeric" required>
+                    </label>
+                  </div>
+                  <label class="field" for="smtp-username">
+                    <span>发件账户</span>
+                    <input id="smtp-username" name="username" type="email" maxlength="320" autocomplete="username">
+                  </label>
+                  <label class="field" for="smtp-password">
+                    <span>App 专用密码</span>
+                    <input id="smtp-password" name="password" type="password" maxlength="4096" autocomplete="current-password" placeholder="留空则保留已保存密码">
+                  </label>
+                  <label class="field" for="smtp-security">
+                    <span>连接安全</span>
+                    <select id="smtp-security" name="security">
+                      <option value="starttls">STARTTLS</option>
+                      <option value="ssl">SSL / TLS</option>
+                    </select>
+                  </label>
+                  <div class="form-actions">
+                    <button class="button button-primary" id="save-smtp-button" type="submit">
+                      <i data-lucide="save" aria-hidden="true"></i>
+                      <span>保存 SMTP</span>
+                    </button>
+                    <button class="button button-secondary" id="check-smtp-button" type="button">
+                      <i data-lucide="plug-zap" aria-hidden="true"></i>
+                      <span>检查连接</span>
+                    </button>
+                    <button class="button button-ghost" type="button" data-open-compose>
+                      <i data-lucide="send" aria-hidden="true"></i>
+                      <span>写邮件</span>
+                    </button>
+                  </div>
+                </form>
+              </section>
+            </div>
+          </section>
+        </div>
+      </main>
+    </div>
+
+    <nav class="mobile-nav" aria-label="移动端导航">
+      <button class="is-active" type="button" data-view="dashboard" aria-current="page">
+        <i data-lucide="layout-dashboard" aria-hidden="true"></i><span>概览</span>
+      </button>
+      <button type="button" data-view="addresses">
+        <i data-lucide="at-sign" aria-hidden="true"></i><span>地址</span>
+      </button>
+      <button type="button" data-view="inbox">
+        <i data-lucide="inbox" aria-hidden="true"></i><span>收件台</span>
+      </button>
+      <button type="button" data-view="settings">
+        <i data-lucide="settings-2" aria-hidden="true"></i><span>设置</span>
+      </button>
+    </nav>
+
+    <dialog class="confirm-dialog" id="confirm-dialog" aria-labelledby="confirm-title" aria-describedby="confirm-message">
+      <form method="dialog">
+        <div class="dialog-icon"><i data-lucide="triangle-alert" aria-hidden="true"></i></div>
+        <h2 id="confirm-title">确认操作</h2>
+        <p id="confirm-message">确认继续此操作？</p>
+        <div class="dialog-actions">
+          <button class="button button-secondary" value="cancel">取消</button>
+          <button class="button button-danger" id="confirm-submit-button" value="confirm">确认</button>
+        </div>
+      </form>
+    </dialog>
+
+    <dialog class="address-label-dialog" id="address-label-dialog" aria-labelledby="address-label-title">
+      <form id="address-label-form">
+        <header class="compose-header">
+          <div>
+            <span class="section-kicker">LABEL MANAGEMENT</span>
+            <h2 id="address-label-title">修改邮箱标签</h2>
+          </div>
+          <button class="icon-button" id="address-label-close-button" type="button" title="关闭标签编辑" aria-label="关闭标签编辑">
+            <i data-lucide="x" aria-hidden="true"></i>
+          </button>
+        </header>
+        <div class="address-label-fields">
+          <div class="address-label-address">
+            <span>隐藏邮箱</span>
+            <code id="address-label-address">-</code>
+          </div>
+          <label class="field" for="address-label-input">
+            <span>标签</span>
+            <input id="address-label-input" name="label" type="text" maxlength="160" autocomplete="off" placeholder="例如：项目名称">
+          </label>
+        </div>
+        <footer class="compose-actions address-label-actions">
+          <button class="button button-secondary" id="address-label-cancel-button" type="button">取消</button>
+          <button class="button button-secondary" id="address-label-local-button" type="button">
+            <i data-lucide="hard-drive" aria-hidden="true"></i>
+            <span>仅本地</span>
+          </button>
+          <button class="button button-primary" id="address-label-save-button" type="submit">
+            <i data-lucide="cloud-upload" aria-hidden="true"></i>
+            <span>同步 iCloud</span>
+          </button>
+        </footer>
+      </form>
+    </dialog>
+
+    <dialog class="message-resolution-dialog" id="message-resolution-dialog" aria-labelledby="message-resolution-title" aria-describedby="message-resolution-text">
+      <form method="dialog">
+        <div class="dialog-icon resolution-icon"><i data-lucide="circle-help" aria-hidden="true"></i></div>
+        <h2 id="message-resolution-title">确认废纸篓结果</h2>
+        <p id="message-resolution-text">请先在服务器邮箱中检查目标文件夹，再选择检查结果。</p>
+        <div class="dialog-actions">
+          <button class="button button-secondary" value="cancel">取消</button>
+          <button class="button button-secondary" value="not_copied">未找到副本</button>
+          <button class="button button-danger" value="copied">已找到副本</button>
+        </div>
+      </form>
+    </dialog>
+
+    <dialog class="message-detail-dialog" id="message-detail-dialog" aria-labelledby="message-detail-title">
+      <article class="message-detail-shell">
+        <header class="message-detail-header">
+          <div>
+            <span class="section-kicker">MESSAGE DETAIL</span>
+            <h2 id="message-detail-title">(无主题)</h2>
+          </div>
+          <button class="icon-button" id="message-detail-close-button" type="button" title="关闭邮件详情" aria-label="关闭邮件详情">
+            <i data-lucide="x" aria-hidden="true"></i>
+          </button>
+        </header>
+        <dl class="message-detail-meta">
+          <div>
+            <dt>发件人</dt>
+            <dd id="message-detail-sender">-</dd>
+          </div>
+          <div>
+            <dt>收件人</dt>
+            <dd id="message-detail-recipients">-</dd>
+          </div>
+          <div>
+            <dt>隐藏邮箱</dt>
+            <dd id="message-detail-address">-</dd>
+          </div>
+          <div>
+            <dt>接收时间</dt>
+            <dd id="message-detail-time">-</dd>
+          </div>
+        </dl>
+        <div class="message-detail-code" id="message-detail-code-row" hidden>
+          <span>验证码</span>
+          <code id="message-detail-code">-</code>
+          <button class="copy-button" id="message-detail-copy-code" type="button" title="复制验证码" aria-label="复制验证码">
+            <i data-lucide="copy" aria-hidden="true"></i>
+          </button>
+        </div>
+        <section class="message-detail-content" aria-labelledby="message-detail-body-title">
+          <div class="message-detail-content-header">
+            <h3 id="message-detail-body-title">正文</h3>
+            <button class="copy-button" id="message-detail-copy-body" type="button" title="复制邮件正文" aria-label="复制邮件正文">
+              <i data-lucide="copy" aria-hidden="true"></i>
+            </button>
+          </div>
+          <pre id="message-detail-body" tabindex="0">正在加载正文...</pre>
+          <p class="message-detail-note" id="message-detail-note" hidden>这封旧邮件目前只有本地摘要，再次同步收件箱后可补全正文。</p>
+        </section>
+      </article>
+    </dialog>
+
+    <dialog class="compose-dialog" id="compose-dialog" aria-labelledby="compose-title">
+      <form id="compose-form">
+        <header class="compose-header">
+          <div>
+            <span class="section-kicker">SMTP OUTBOX</span>
+            <h2 id="compose-title">写邮件</h2>
+          </div>
+          <button class="icon-button compose-close" id="compose-close-button" type="button" title="关闭写信窗口" aria-label="关闭写信窗口">
+            <i data-lucide="x" aria-hidden="true"></i>
+          </button>
+        </header>
+        <div class="compose-sender">
+          <span>发件账户</span>
+          <strong id="compose-sender-account">未配置</strong>
+        </div>
+        <div class="compose-fields">
+          <label class="field" for="smtp-to">
+            <span>收件人</span>
+            <input id="smtp-to" name="to" type="text" maxlength="6400" autocomplete="off" placeholder="recipient@example.com" required>
+          </label>
+          <div class="compose-copy-fields">
+            <label class="field" for="smtp-cc">
+              <span>抄送</span>
+              <input id="smtp-cc" name="cc" type="text" maxlength="6400" autocomplete="off">
+            </label>
+            <label class="field" for="smtp-bcc">
+              <span>密送</span>
+              <input id="smtp-bcc" name="bcc" type="text" maxlength="6400" autocomplete="off">
+            </label>
+          </div>
+          <label class="field" for="smtp-subject">
+            <span>主题</span>
+            <input id="smtp-subject" name="subject" type="text" maxlength="500" autocomplete="off">
+          </label>
+          <label class="field compose-body" for="smtp-body">
+            <span>正文</span>
+            <textarea id="smtp-body" name="body" rows="10" maxlength="1000000" required></textarea>
+          </label>
+        </div>
+        <footer class="compose-actions">
+          <button class="button button-secondary" id="compose-cancel-button" type="button">取消</button>
+          <button class="button button-primary" id="send-email-button" type="submit">
+            <i data-lucide="send" aria-hidden="true"></i>
+            <span>发送</span>
+          </button>
+        </footer>
+      </form>
+    </dialog>
+
+    <div class="toast-region" id="toast-region" aria-live="polite" aria-atomic="true"></div>
+  </body>
+</html>

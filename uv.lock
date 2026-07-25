@@ -110,6 +110,40 @@ wheels = [
 ]
 
 [[package]]
+name = "aliasdock"
+version = "2.0.0"
+source = { editable = "." }
+dependencies = [
+    { name = "aiohttp" },
+    { name = "certifi" },
+    { name = "click" },
+    { name = "rich" },
+]
+
+[package.optional-dependencies]
+capture = [
+    { name = "playwright" },
+]
+
+[package.dev-dependencies]
+dev = [
+    { name = "ruff" },
+]
+
+[package.metadata]
+requires-dist = [
+    { name = "aiohttp", specifier = ">=3.9.4" },
+    { name = "certifi", specifier = ">=2024.2.2" },
+    { name = "click", specifier = ">=8.1.7" },
+    { name = "playwright", marker = "extra == 'capture'", specifier = ">=1.56.0" },
+    { name = "rich", specifier = ">=13.7.1" },
+]
+provides-extras = ["capture"]
+
+[package.metadata.requires-dev]
+dev = [{ name = "ruff", specifier = ">=0.15.12" }]
+
+[[package]]
 name = "attrs"
 version = "26.1.0"
 source = { registry = "https://pypi.org/simple" }
@@ -303,40 +337,6 @@ wheels = [
     { url = "https://files.pythonhosted.org/packages/a7/13/1055e1dda7882073eda533e2b96c62e55bbd2db7fda6d5ece992febc7071/greenlet-3.5.3-cp315-cp315t-win_amd64.whl", hash = "sha256:8ff8bed3e3baa20a3ea261ce00526f1898ad4801d4886fd2220580ee0ad8fadf", size = 244007, upload-time = "2026-06-26T18:22:04.353Z" },
     { url = "https://files.pythonhosted.org/packages/b4/0d/ca7d15afbdc397e3401134c9e1800d51d12b829661786187a4ad08fe484f/greenlet-3.5.3-cp315-cp315t-win_arm64.whl", hash = "sha256:b7068bd09f761f3f5b4d214c2bed063186b2a86148c740b3873e3f56d79bac31", size = 242586, upload-time = "2026-06-26T18:23:37.93Z" },
 ]
-
-[[package]]
-name = "hidemyemail-generator"
-version = "1.0.0"
-source = { editable = "." }
-dependencies = [
-    { name = "aiohttp" },
-    { name = "certifi" },
-    { name = "click" },
-    { name = "rich" },
-]
-
-[package.optional-dependencies]
-capture = [
-    { name = "playwright" },
-]
-
-[package.dev-dependencies]
-dev = [
-    { name = "ruff" },
-]
-
-[package.metadata]
-requires-dist = [
-    { name = "aiohttp", specifier = ">=3.9.4" },
-    { name = "certifi", specifier = ">=2024.2.2" },
-    { name = "click", specifier = ">=8.1.7" },
-    { name = "playwright", marker = "extra == 'capture'", specifier = ">=1.56.0" },
-    { name = "rich", specifier = ">=13.7.1" },
-]
-provides-extras = ["capture"]
-
-[package.metadata.requires-dev]
-dev = [{ name = "ruff", specifier = ">=0.15.12" }]
 
 [[package]]
 name = "idna"
