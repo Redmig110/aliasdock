@@ -1,4 +1,6 @@
 import asyncio
+import base64
+import binascii
 import datetime
 import json
 import logging
@@ -54,6 +56,7 @@ from hidemyemail_generator.main import (
 from hidemyemail_generator.inbox_push import InboxPushService, InboxPushSyncError
 from hidemyemail_generator.outbox import (
     SMTP_SECURITY_MODES,
+    SmtpAttachment,
     SmtpConfig,
     check_smtp_connection,
     load_smtp_config,
@@ -69,6 +72,11 @@ MAX_GENERATION_COUNT = 50
 MAX_LIST_LIMIT = 500
 MAX_SMTP_RECIPIENTS = 50
 MAX_SMTP_BODY_LENGTH = 1_000_000
+MAX_SMTP_HTML_BODY_LENGTH = 1_000_000
+MAX_SMTP_ATTACHMENT_COUNT = 10
+MAX_SMTP_ATTACHMENT_BYTES = 14 * 1024 * 1024
+MAX_SMTP_TOTAL_ATTACHMENT_BYTES = 14 * 1024 * 1024
+MAX_SMTP_REQUEST_BYTES = 32 * 1024 * 1024
 VALID_REGIONS = {"global", "china"}
 SMTP_ADDRESS_RE = re.compile(r"^[^@\s,<>]+@[^@\s,<>]+\.[^@\s,<>]+$")
 
@@ -1321,6 +1329,65 @@ def _smtp_failure_detail(exc: Exception, config: SmtpConfig) -> str:
     return _external_error_detail(exc, config.password)
 
 
+def _smtp_attachments_from_payload(payload: dict[str, Any]) -> list[SmtpAttachment]:
+    raw_attachments = payload.get("attachments", [])
+    if raw_attachments is None:
+        return []
+    if not isinstance(raw_attachments, list):
+        raise ApiError(400, "Attachments must be a list", "invalid_attachment")
+    if len(raw_attachments) > MAX_SMTP_ATTACHMENT_COUNT:
+        raise ApiError(
+            400,
+            f"A message can include at most {MAX_SMTP_ATTACHMENT_COUNT} attachments",
+            "too_many_attachments",
+        )
+
+    attachments: list[SmtpAttachment] = []
+    total_size = 0
+    for raw_attachment in raw_attachments:
+        if not isinstance(raw_attachment, dict):
+            raise ApiError(400, "Attachment must be an object", "invalid_attachment")
+        filename = raw_attachment.get("name")
+        content_type = raw_attachment.get("type") or "application/octet-stream"
+        encoded = raw_attachment.get("data")
+        if not isinstance(filename, str) or not isinstance(content_type, str):
+            raise ApiError(
+                400, "Attachment metadata is invalid", "invalid_attachment"
+            )
+        if not isinstance(encoded, str):
+            raise ApiError(400, "Attachment data is invalid", "invalid_attachment")
+        try:
+            data = base64.b64decode(encoded, validate=True)
+        except (binascii.Error, ValueError) as exc:
+            raise ApiError(
+                400, "Attachment data must be valid Base64", "invalid_attachment"
+            ) from exc
+        if len(data) > MAX_SMTP_ATTACHMENT_BYTES:
+            raise ApiError(
+                400,
+                f'Attachment "{filename}" exceeds the per-file size limit',
+                "attachment_too_large",
+            )
+        total_size += len(data)
+        if total_size > MAX_SMTP_TOTAL_ATTACHMENT_BYTES:
+            raise ApiError(
+                400,
+                "Attachments exceed the total size limit",
+                "attachments_too_large",
+            )
+        try:
+            attachments.append(
+                SmtpAttachment(
+                    filename=filename,
+                    content_type=content_type,
+                    data=data,
+                )
+            )
+        except ValueError as exc:
+            raise ApiError(400, str(exc), "invalid_attachment") from exc
+    return attachments
+
+
 async def handle_smtp_config_get(request: web.Request) -> web.Response:
     return _json_ok(_smtp_config_summary(request.app[CONFIG_KEY]))
 
@@ -1377,6 +1444,15 @@ async def handle_smtp_send(request: web.Request) -> web.Response:
         raise ApiError(400, "Body is required", "missing_field")
     if len(body) > MAX_SMTP_BODY_LENGTH:
         raise ApiError(400, "Body is too long", "invalid_field")
+    html_body = payload.get("htmlBody")
+    if html_body is not None:
+        if not isinstance(html_body, str):
+            raise ApiError(400, "HTML body must be text", "invalid_field")
+        if not html_body.strip():
+            raise ApiError(400, "HTML body is empty", "missing_field")
+        if len(html_body) > MAX_SMTP_HTML_BODY_LENGTH:
+            raise ApiError(400, "HTML body is too long", "invalid_field")
+    attachments = _smtp_attachments_from_payload(payload)
 
     try:
         delivery = await asyncio.to_thread(
@@ -1387,6 +1463,8 @@ async def handle_smtp_send(request: web.Request) -> web.Response:
             bcc=bcc,
             subject=subject,
             body=body,
+            html_body=html_body,
+            attachments=attachments,
         )
     except Exception as exc:
         detail = _smtp_failure_detail(exc, smtp_config)
@@ -1470,7 +1548,7 @@ def create_app(
             trusted_host_middleware,
             same_origin_middleware,
         ],
-        client_max_size=2 * 1024 * 1024,
+        client_max_size=MAX_SMTP_REQUEST_BYTES,
     )
     app[CONFIG_KEY] = config or WebConfig.from_data_dir(Path.cwd())
     app[ALLOWED_HOSTS_KEY] = frozenset({"127.0.0.1", "localhost", "::1"})

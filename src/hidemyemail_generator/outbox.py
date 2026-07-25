@@ -1,4 +1,5 @@
 import json
+import re
 import smtplib
 import ssl
 from contextlib import suppress
@@ -18,6 +19,10 @@ from hidemyemail_generator.security import (
 DEFAULT_SMTP_CONFIG_FILE = "smtp_config.json"
 DEFAULT_SMTP_TIMEOUT_SECONDS = 30
 SMTP_SECURITY_MODES = ("starttls", "ssl")
+SMTP_CONTENT_TYPE_RE = re.compile(
+    r"^[a-z0-9][a-z0-9!#$&^_.+-]{0,126}/[a-z0-9][a-z0-9!#$&^_.+-]{0,126}$",
+    re.IGNORECASE,
+)
 
 
 @dataclass(frozen=True)
@@ -58,6 +63,35 @@ class SmtpDelivery:
     accepted: int
     rejected: int
     rejected_addresses: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class SmtpAttachment:
+    filename: str
+    content_type: str
+    data: bytes
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.filename, str) or not self.filename.strip():
+            raise ValueError("Attachment filename is required")
+        filename = self.filename.strip()
+        if (
+            len(filename) > 255
+            or filename in {".", ".."}
+            or "/" in filename
+            or "\\" in filename
+            or any(ord(char) < 32 or ord(char) == 127 for char in filename)
+        ):
+            raise ValueError("Attachment filename is invalid")
+        if not isinstance(self.content_type, str):
+            raise ValueError("Attachment content type is invalid")
+        content_type = self.content_type.strip().lower()
+        if not SMTP_CONTENT_TYPE_RE.fullmatch(content_type):
+            raise ValueError("Attachment content type is invalid")
+        if not isinstance(self.data, bytes):
+            raise ValueError("Attachment data must be bytes")
+        object.__setattr__(self, "filename", filename)
+        object.__setattr__(self, "content_type", content_type)
 
 
 def load_smtp_config(
@@ -167,6 +201,8 @@ def send_smtp_message(
     body: str,
     cc: Iterable[str] = (),
     bcc: Iterable[str] = (),
+    html_body: str | None = None,
+    attachments: Iterable[SmtpAttachment] = (),
 ) -> SmtpDelivery:
     to_addresses = _clean_recipients(to)
     cc_addresses = _clean_recipients(cc)
@@ -176,6 +212,13 @@ def send_smtp_message(
         raise ValueError("At least one recipient is required")
     if any(char in subject for char in "\r\n"):
         raise ValueError("Subject contains invalid characters")
+    if html_body is not None and (
+        not isinstance(html_body, str) or not html_body.strip()
+    ):
+        raise ValueError("HTML body must contain text")
+    attachment_values = list(attachments)
+    if not all(isinstance(item, SmtpAttachment) for item in attachment_values):
+        raise ValueError("Attachments must be SmtpAttachment instances")
 
     message = EmailMessage()
     sender_domain = config.username.rsplit("@", 1)[-1]
@@ -188,6 +231,16 @@ def send_smtp_message(
         message["Cc"] = ", ".join(cc_addresses)
     message["Subject"] = subject
     message.set_content(body)
+    if html_body is not None:
+        message.add_alternative(html_body, subtype="html")
+    for attachment in attachment_values:
+        maintype, subtype = attachment.content_type.split("/", 1)
+        message.add_attachment(
+            attachment.data,
+            maintype=maintype,
+            subtype=subtype,
+            filename=attachment.filename,
+        )
 
     client = _connect_smtp(config)
     try:

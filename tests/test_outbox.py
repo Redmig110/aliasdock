@@ -6,6 +6,7 @@ from unittest.mock import Mock, patch
 
 from hidemyemail_generator.outbox import (
     DEFAULT_SMTP_TIMEOUT_SECONDS,
+    SmtpAttachment,
     SmtpConfig,
     SmtpDelivery,
     check_smtp_connection,
@@ -124,6 +125,66 @@ class SmtpDeliveryTests(unittest.TestCase):
         self.assertEqual(delivery.accepted, 1)
         self.assertEqual(delivery.rejected, 1)
         self.assertEqual(delivery.rejected_addresses, ("blocked@example.com",))
+
+    def test_sends_html_alternative_and_attachments(self):
+        client = Mock()
+        client.send_message.return_value = {}
+        attachments = [
+            SmtpAttachment(
+                filename="notes.txt",
+                content_type="text/plain",
+                data=b"Release notes",
+            ),
+            SmtpAttachment(
+                filename="pixel.png",
+                content_type="image/png",
+                data=b"\x89PNG\r\n",
+            ),
+        ]
+
+        with patch("hidemyemail_generator.outbox.smtplib.SMTP", return_value=client):
+            send_smtp_message(
+                self.config,
+                to=["recipient@example.com"],
+                subject="Rich update",
+                body="Delivery complete.",
+                html_body="<p>Delivery <strong>complete</strong>.</p>",
+                attachments=attachments,
+            )
+
+        message = client.send_message.call_args.args[0]
+        plain_part = message.get_body(preferencelist=("plain",))
+        html_part = message.get_body(preferencelist=("html",))
+        attached_parts = list(message.iter_attachments())
+
+        self.assertIsNotNone(plain_part)
+        self.assertIsNotNone(html_part)
+        self.assertIn("Delivery complete.", plain_part.get_content())
+        self.assertIn("<strong>complete</strong>", html_part.get_content())
+        self.assertEqual(
+            [part.get_filename() for part in attached_parts],
+            ["notes.txt", "pixel.png"],
+        )
+        self.assertEqual(
+            [part.get_content_type() for part in attached_parts],
+            ["text/plain", "image/png"],
+        )
+        self.assertEqual(attached_parts[0].get_payload(decode=True), b"Release notes")
+        self.assertEqual(attached_parts[1].get_payload(decode=True), b"\x89PNG\r\n")
+
+    def test_rejects_unsafe_attachment_metadata(self):
+        with self.assertRaisesRegex(ValueError, "filename"):
+            SmtpAttachment(
+                filename="../secret.txt",
+                content_type="text/plain",
+                data=b"secret",
+            )
+        with self.assertRaisesRegex(ValueError, "content type"):
+            SmtpAttachment(
+                filename="notes.txt",
+                content_type="text/plain; charset=utf-8",
+                data=b"notes",
+            )
 
     def test_uses_implicit_tls_for_ssl_mode(self):
         config = SmtpConfig(

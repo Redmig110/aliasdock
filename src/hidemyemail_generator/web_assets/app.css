@@ -1951,7 +1951,7 @@ code.cell-primary {
 }
 
 .compose-dialog {
-  width: min(720px, calc(100vw - 32px));
+  width: min(780px, calc(100vw - 32px));
   max-height: calc(100vh - 32px);
 }
 
@@ -2013,8 +2013,253 @@ code.cell-primary {
   gap: 12px;
 }
 
-.compose-body textarea {
+.compose-editor,
+.compose-attachments {
+  display: grid;
+  min-width: 0;
+  gap: 8px;
+}
+
+.compose-editor-heading,
+.compose-attachments-heading {
+  display: flex;
+  min-width: 0;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.compose-editor-heading > span,
+.compose-attachments-heading #compose-attachments-label {
+  color: var(--text-soft);
+  font-size: 12px;
+  font-weight: 650;
+}
+
+.compose-mode-toggle {
+  flex: 0 0 auto;
+}
+
+.compose-mode-toggle button {
+  min-height: 44px;
+  padding-right: 11px;
+  padding-left: 11px;
+}
+
+.compose-format-toolbar {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 4px;
+  overflow-x: auto;
+  border: 1px solid var(--border);
+  border-bottom: 0;
+  border-radius: var(--radius) var(--radius) 0 0;
+  background: var(--surface-subtle);
+}
+
+.compose-format-toolbar:not([hidden]) {
+  margin-bottom: -8px;
+}
+
+.compose-tool-button,
+.compose-attachment-remove {
+  display: inline-grid;
+  width: 44px;
+  height: 44px;
+  flex: 0 0 44px;
+  padding: 0;
+  place-items: center;
+  border: 1px solid transparent;
+  border-radius: var(--radius);
+  background: transparent;
+  color: var(--text-soft);
+  transition:
+    border-color 160ms ease,
+    background-color 160ms ease,
+    color 160ms ease;
+}
+
+.compose-tool-button:hover:not(:disabled),
+.compose-attachment-remove:hover:not(:disabled) {
+  border-color: var(--border);
+  background: var(--surface);
+  color: var(--text);
+}
+
+.compose-tool-button[aria-pressed="true"] {
+  border-color: color-mix(in srgb, var(--primary) 34%, var(--border));
+  background: var(--primary-soft);
+  color: var(--primary);
+}
+
+.compose-tool-button .lucide,
+.compose-attachment-remove .lucide {
+  width: 17px;
+  height: 17px;
+}
+
+#smtp-body,
+.compose-rich-body {
+  width: 100%;
   min-height: 210px;
+  padding: 12px 14px;
+  overflow-y: auto;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius);
+  outline: 0;
+  background: var(--surface);
+  color: var(--text);
+  font-size: 13px;
+  line-height: 1.65;
+  transition:
+    border-color 160ms ease,
+    box-shadow 160ms ease,
+    background-color 160ms ease;
+}
+
+#smtp-body {
+  resize: vertical;
+  font-family: "Cascadia Code", "SFMono-Regular", Consolas, monospace;
+}
+
+.compose-rich-body {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.compose-format-toolbar:not([hidden]) + #smtp-body[hidden] + .compose-rich-body {
+  border-top-left-radius: 0;
+  border-top-right-radius: 0;
+}
+
+#smtp-body:hover,
+.compose-rich-body:hover {
+  border-color: color-mix(in srgb, var(--primary) 42%, var(--border));
+}
+
+#smtp-body:focus,
+.compose-rich-body:focus {
+  border-color: var(--primary);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--primary) 16%, transparent);
+}
+
+.compose-rich-body:empty::before {
+  color: var(--text-muted);
+  content: attr(data-placeholder);
+  pointer-events: none;
+}
+
+.compose-rich-body a {
+  color: var(--primary);
+  text-decoration: underline;
+}
+
+.compose-rich-body p,
+.compose-rich-body blockquote,
+.compose-rich-body ul,
+.compose-rich-body ol {
+  margin: 0 0 10px;
+}
+
+.compose-rich-body p:last-child,
+.compose-rich-body blockquote:last-child,
+.compose-rich-body ul:last-child,
+.compose-rich-body ol:last-child {
+  margin-bottom: 0;
+}
+
+.compose-rich-body blockquote {
+  padding-left: 12px;
+  border-left: 3px solid var(--border-strong);
+  color: var(--text-soft);
+}
+
+.compose-field-error {
+  margin: 0;
+  color: var(--danger);
+  font-size: 11px;
+  font-weight: 650;
+}
+
+.compose-attachments-heading > div {
+  display: flex;
+  min-width: 0;
+  align-items: baseline;
+  gap: 10px;
+}
+
+.compose-attachments-heading small {
+  color: var(--text-muted);
+  font-size: 11px;
+  white-space: nowrap;
+}
+
+.compose-attachments-heading .button {
+  flex: 0 0 auto;
+}
+
+.compose-attachment-list {
+  padding: 0;
+  margin: 0;
+  overflow: hidden;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--surface);
+  list-style: none;
+}
+
+.compose-attachment-item {
+  display: grid;
+  min-height: 58px;
+  grid-template-columns: 36px minmax(0, 1fr) 44px;
+  align-items: center;
+  gap: 10px;
+  padding: 6px 7px 6px 10px;
+}
+
+.compose-attachment-item + .compose-attachment-item {
+  border-top: 1px solid var(--border);
+}
+
+.compose-attachment-icon {
+  display: inline-grid;
+  width: 36px;
+  height: 36px;
+  place-items: center;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--surface-subtle);
+  color: var(--text-muted);
+}
+
+.compose-attachment-icon .lucide {
+  width: 17px;
+  height: 17px;
+}
+
+.compose-attachment-item > div {
+  display: grid;
+  min-width: 0;
+  gap: 2px;
+}
+
+.compose-attachment-item strong,
+.compose-attachment-item small {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.compose-attachment-item strong {
+  color: var(--text);
+  font-size: 12px;
+  font-weight: 650;
+}
+
+.compose-attachment-item small {
+  color: var(--text-muted);
+  font-size: 10px;
 }
 
 .compose-actions {
@@ -2593,6 +2838,21 @@ code.cell-primary {
     grid-template-columns: 1fr;
   }
 
+  .compose-editor-heading,
+  .compose-attachments-heading {
+    align-items: flex-start;
+  }
+
+  .compose-attachments-heading {
+    flex-wrap: wrap;
+  }
+
+  .compose-attachments-heading > div {
+    align-items: flex-start;
+    flex-direction: column;
+    gap: 2px;
+  }
+
   .compose-actions .button {
     flex: 1;
   }
@@ -2662,6 +2922,10 @@ code.cell-primary {
 }
 
 @media (max-width: 420px) {
+  .compose-attachments-heading .button {
+    width: 100%;
+  }
+
   .address-label-actions {
     display: grid;
     grid-template-columns: repeat(2, minmax(0, 1fr));

@@ -1,4 +1,5 @@
 import asyncio
+import base64
 import json
 import tempfile
 import unittest
@@ -20,7 +21,11 @@ from hidemyemail_generator.inbox import (
     load_config,
     upsert_address,
 )
-from hidemyemail_generator.outbox import SmtpDelivery, load_smtp_config
+from hidemyemail_generator.outbox import (
+    SmtpAttachment,
+    SmtpDelivery,
+    load_smtp_config,
+)
 from hidemyemail_generator.web import (
     INBOX_EVENT_BROKER_KEY,
     InboxEventBroker,
@@ -109,11 +114,14 @@ class WebApplicationTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("<strong>AliasDock</strong>", page)
         self.assertIn('id="smtp-config-form"', page)
         self.assertIn('id="compose-dialog"', page)
+        self.assertIn('id="compose-rich-body"', page)
+        self.assertIn('id="compose-attachment-input"', page)
+        self.assertIn("0 / 10 · 0 B / 14 MB", page)
         self.assertIn('id="imap-trash-folder"', page)
         self.assertIn('id="message-resolution-dialog"', page)
         self.assertIn('id="message-detail-dialog"', page)
-        self.assertIn('/assets/app.css?v=2.0.0-23', page)
-        self.assertIn('/assets/app.js?v=2.0.0-23', page)
+        self.assertIn('/assets/app.css?v=2.0.0-24', page)
+        self.assertIn('/assets/app.js?v=2.0.0-24', page)
         self.assertIn('id="message-search"', page)
         self.assertIn('aria-label="搜索邮件"', page)
         self.assertIn('id="select-all-messages"', page)
@@ -807,6 +815,14 @@ class WebApplicationTests(unittest.IsolatedAsyncioTestCase):
                     "bcc": "hidden@example.com",
                     "subject": "Status update",
                     "body": "Delivery complete.",
+                    "htmlBody": "<p>Delivery <strong>complete</strong>.</p>",
+                    "attachments": [
+                        {
+                            "name": "notes.txt",
+                            "type": "text/plain",
+                            "data": base64.b64encode(b"Release notes").decode("ascii"),
+                        }
+                    ],
                 },
             )
         payload = await response.json()
@@ -817,6 +833,113 @@ class WebApplicationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(payload["data"]["rejectedAddresses"], ["hidden@example.com"])
         self.assertEqual(payload["data"]["messageId"], "<message-id@example.com>")
         sender.assert_called_once()
+        self.assertEqual(
+            sender.call_args.kwargs["html_body"],
+            "<p>Delivery <strong>complete</strong>.</p>",
+        )
+        self.assertEqual(
+            sender.call_args.kwargs["attachments"],
+            [
+                SmtpAttachment(
+                    filename="notes.txt",
+                    content_type="text/plain",
+                    data=b"Release notes",
+                )
+            ],
+        )
+
+    async def test_rejects_invalid_smtp_attachment_before_delivery(self):
+        await self.client.put(
+            "/api/smtp/config",
+            json={
+                "host": "smtp.mail.me.com",
+                "port": 587,
+                "username": "person@icloud.com",
+                "password": "app-password",
+                "security": "starttls",
+            },
+        )
+
+        with patch("hidemyemail_generator.web.send_smtp_message") as sender:
+            response = await self.client.post(
+                "/api/smtp/send",
+                json={
+                    "to": "recipient@example.com",
+                    "subject": "Status update",
+                    "body": "Delivery complete.",
+                    "attachments": [
+                        {
+                            "name": "notes.txt",
+                            "type": "text/plain",
+                            "data": "not-base64!",
+                        }
+                    ],
+                },
+            )
+
+        payload = await response.json()
+        self.assertEqual(response.status, 400)
+        self.assertEqual(payload["error"]["code"], "invalid_attachment")
+        sender.assert_not_called()
+
+    async def test_rejects_smtp_attachment_limits_before_delivery(self):
+        await self.client.put(
+            "/api/smtp/config",
+            json={
+                "host": "smtp.mail.me.com",
+                "port": 587,
+                "username": "person@icloud.com",
+                "password": "app-password",
+                "security": "starttls",
+            },
+        )
+        attachment = {
+            "name": "notes.txt",
+            "type": "text/plain",
+            "data": base64.b64encode(b"1234").decode("ascii"),
+        }
+
+        with patch("hidemyemail_generator.web.MAX_SMTP_ATTACHMENT_COUNT", 1):
+            response = await self.client.post(
+                "/api/smtp/send",
+                json={
+                    "to": "recipient@example.com",
+                    "subject": "Status update",
+                    "body": "Delivery complete.",
+                    "attachments": [attachment, attachment],
+                },
+            )
+        payload = await response.json()
+        self.assertEqual(response.status, 400)
+        self.assertEqual(payload["error"]["code"], "too_many_attachments")
+
+        with patch("hidemyemail_generator.web.MAX_SMTP_ATTACHMENT_BYTES", 3):
+            response = await self.client.post(
+                "/api/smtp/send",
+                json={
+                    "to": "recipient@example.com",
+                    "subject": "Status update",
+                    "body": "Delivery complete.",
+                    "attachments": [attachment],
+                },
+            )
+        payload = await response.json()
+        self.assertEqual(response.status, 400)
+        self.assertEqual(payload["error"]["code"], "attachment_too_large")
+
+        with patch("hidemyemail_generator.web.MAX_SMTP_TOTAL_ATTACHMENT_BYTES", 3):
+            response = await self.client.post(
+                "/api/smtp/send",
+                json={
+                    "to": "recipient@example.com",
+                    "subject": "Status update",
+                    "body": "Delivery complete.",
+                    "attachments": [attachment],
+                },
+            )
+        payload = await response.json()
+        self.assertEqual(response.status, 400)
+        self.assertEqual(payload["error"]["code"], "attachments_too_large")
 
     async def test_checks_visible_smtp_values_without_saving_them(self):
         await self.client.put(

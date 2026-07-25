@@ -8,9 +8,9 @@
     <meta name="theme-color" content="#f4f6f8">
     <title>AliasDock | 本地控制台</title>
     <link rel="icon" href="/assets/favicon.svg" type="image/svg+xml">
-    <link rel="stylesheet" href="/assets/app.css?v=2.0.0-23">
+    <link rel="stylesheet" href="/assets/app.css?v=2.0.0-24">
     <script src="/assets/vendor/lucide.min.js" defer></script>
-    <script src="/assets/app.js?v=2.0.0-23" defer></script>
+    <script src="/assets/app.js?v=2.0.0-24" defer></script>
   </head>
   <body>
     <a class="skip-link" href="#main-content">跳到主要内容</a>
@@ -653,10 +653,52 @@
             <span>主题</span>
             <input id="smtp-subject" name="subject" type="text" maxlength="500" autocomplete="off">
           </label>
-          <label class="field compose-body" for="smtp-body">
-            <span>正文</span>
-            <textarea id="smtp-body" name="body" rows="10" maxlength="1000000" required></textarea>
-          </label>
+          <section class="compose-editor" aria-labelledby="compose-body-label">
+            <div class="compose-editor-heading">
+              <span id="compose-body-label">正文</span>
+              <div class="segmented-control compose-mode-toggle" role="group" aria-label="正文格式">
+                <button id="compose-mode-text" type="button" aria-pressed="true">纯文本</button>
+                <button id="compose-mode-html" type="button" aria-pressed="false">富文本</button>
+              </div>
+            </div>
+            <div class="compose-format-toolbar" id="compose-format-toolbar" role="toolbar" aria-label="富文本格式" hidden>
+              <button class="compose-tool-button" type="button" data-compose-command="bold" title="加粗" aria-label="加粗" aria-pressed="false">
+                <i data-lucide="bold" aria-hidden="true"></i>
+              </button>
+              <button class="compose-tool-button" type="button" data-compose-command="italic" title="斜体" aria-label="斜体" aria-pressed="false">
+                <i data-lucide="italic" aria-hidden="true"></i>
+              </button>
+              <button class="compose-tool-button" type="button" data-compose-command="insertUnorderedList" title="项目列表" aria-label="项目列表" aria-pressed="false">
+                <i data-lucide="list" aria-hidden="true"></i>
+              </button>
+              <button class="compose-tool-button" type="button" data-compose-command="insertOrderedList" title="编号列表" aria-label="编号列表" aria-pressed="false">
+                <i data-lucide="list-ordered" aria-hidden="true"></i>
+              </button>
+              <button class="compose-tool-button" type="button" data-compose-command="createLink" title="插入链接" aria-label="插入链接">
+                <i data-lucide="link" aria-hidden="true"></i>
+              </button>
+              <button class="compose-tool-button" type="button" data-compose-command="removeFormat" title="清除格式" aria-label="清除格式">
+                <i data-lucide="remove-formatting" aria-hidden="true"></i>
+              </button>
+            </div>
+            <textarea id="smtp-body" name="body" rows="10" maxlength="1000000" aria-labelledby="compose-body-label" required></textarea>
+            <div class="compose-rich-body" id="compose-rich-body" role="textbox" aria-multiline="true" aria-labelledby="compose-body-label" contenteditable="false" data-placeholder="输入邮件正文" hidden></div>
+            <p class="compose-field-error" id="compose-body-error" role="alert" hidden>请输入邮件正文</p>
+          </section>
+          <section class="compose-attachments" aria-labelledby="compose-attachments-label">
+            <div class="compose-attachments-heading">
+              <div>
+                <span id="compose-attachments-label">附件</span>
+                <small id="compose-attachment-summary" aria-live="polite">0 / 10 · 0 B / 14 MB</small>
+              </div>
+              <button class="button button-secondary" id="compose-add-attachment" type="button">
+                <i data-lucide="paperclip" aria-hidden="true"></i>
+                <span>添加附件</span>
+              </button>
+              <input class="sr-only" id="compose-attachment-input" type="file" multiple tabindex="-1" aria-label="选择邮件附件">
+            </div>
+            <ul class="compose-attachment-list" id="compose-attachment-list" hidden></ul>
+          </section>
         </div>
         <footer class="compose-actions">
           <button class="button button-secondary" id="compose-cancel-button" type="button">取消</button>
