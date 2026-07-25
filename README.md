@@ -23,7 +23,7 @@ IC-VeilMail turns the original Hide My Email command-line workflow into a comple
 - Track aliases as available, used, or trashed; permanently delete eligible cloud aliases after confirmation.
 - Receive mail through IMAP, keep the inbox current with IMAP IDLE, and extract verification codes locally.
 - Search, inspect, select, move, and permanently delete mailbox messages.
-- Send plain-text or rich HTML mail with CC, BCC, and attachments through a separately configured SMTP account.
+- Send plain-text or rich HTML mail with CC, BCC, attachments, and CID-backed inline images through a separately configured SMTP account.
 - Export address and message data as CSV.
 - Support global iCloud and iCloud China regions.
 - Store credentials and mailbox data only on the local machine.
@@ -83,7 +83,9 @@ Hide My Email aliases are forwarding addresses, not SMTP login accounts. Outboun
 
 Other providers, including QQ Mail, can be used when they offer SMTP with STARTTLS or implicit TLS. Use that provider's SMTP host, port, full account name, and app password or authorization code; its own sending limits still apply.
 
-IC-VeilMail accepts up to 10 attachments with a 14 MiB per-file and combined raw size limit. This leaves room for MIME encoding under iCloud Mail's 20 MB message limit; Mail Drop is not available through ordinary SMTP.
+The rich-text editor supports formatted text plus inline GIF, JPEG, PNG, or WebP images selected from the toolbar, pasted from the clipboard, or dropped into the message body. Inline images use CID MIME parts for broad mail-client compatibility rather than Data URLs.
+
+IC-VeilMail accepts up to 10 combined attachments and inline images with a 14 MiB per-file and combined raw size limit. This leaves room for MIME encoding under iCloud Mail's 20 MB message limit; Mail Drop is not available through ordinary SMTP.
 
 ## Local Data
 

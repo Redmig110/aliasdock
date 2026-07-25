@@ -9,6 +9,7 @@ from hidemyemail_generator.outbox import (
     SmtpAttachment,
     SmtpConfig,
     SmtpDelivery,
+    SmtpInlineImage,
     check_smtp_connection,
     load_smtp_config,
     save_smtp_config,
@@ -126,7 +127,7 @@ class SmtpDeliveryTests(unittest.TestCase):
         self.assertEqual(delivery.rejected, 1)
         self.assertEqual(delivery.rejected_addresses, ("blocked@example.com",))
 
-    def test_sends_html_alternative_and_attachments(self):
+    def test_sends_html_alternative_attachments_and_inline_images(self):
         client = Mock()
         client.send_message.return_value = {}
         attachments = [
@@ -141,6 +142,14 @@ class SmtpDeliveryTests(unittest.TestCase):
                 data=b"\x89PNG\r\n",
             ),
         ]
+        inline_images = [
+            SmtpInlineImage(
+                filename="diagram.png",
+                content_type="image/png",
+                data=b"inline-image",
+                content_id="image-1@ic-veilmail.local",
+            )
+        ]
 
         with patch("hidemyemail_generator.outbox.smtplib.SMTP", return_value=client):
             send_smtp_message(
@@ -148,14 +157,19 @@ class SmtpDeliveryTests(unittest.TestCase):
                 to=["recipient@example.com"],
                 subject="Rich update",
                 body="Delivery complete.",
-                html_body="<p>Delivery <strong>complete</strong>.</p>",
+                html_body=(
+                    '<p>Delivery <strong>complete</strong>.</p>'
+                    '<img src="cid:image-1@ic-veilmail.local" alt="diagram.png">'
+                ),
                 attachments=attachments,
+                inline_images=inline_images,
             )
 
         message = client.send_message.call_args.args[0]
         plain_part = message.get_body(preferencelist=("plain",))
         html_part = message.get_body(preferencelist=("html",))
         attached_parts = list(message.iter_attachments())
+        related_parts = [part for part in message.walk() if part["Content-ID"]]
 
         self.assertIsNotNone(plain_part)
         self.assertIsNotNone(html_part)
@@ -171,6 +185,11 @@ class SmtpDeliveryTests(unittest.TestCase):
         )
         self.assertEqual(attached_parts[0].get_payload(decode=True), b"Release notes")
         self.assertEqual(attached_parts[1].get_payload(decode=True), b"\x89PNG\r\n")
+        self.assertEqual(len(related_parts), 1)
+        self.assertEqual(related_parts[0]["Content-ID"], "<image-1@ic-veilmail.local>")
+        self.assertEqual(related_parts[0].get_content_disposition(), "inline")
+        self.assertEqual(related_parts[0].get_filename(), "diagram.png")
+        self.assertEqual(related_parts[0].get_payload(decode=True), b"inline-image")
 
     def test_rejects_unsafe_attachment_metadata(self):
         with self.assertRaisesRegex(ValueError, "filename"):
@@ -184,6 +203,37 @@ class SmtpDeliveryTests(unittest.TestCase):
                 filename="notes.txt",
                 content_type="text/plain; charset=utf-8",
                 data=b"notes",
+            )
+        with self.assertRaisesRegex(ValueError, "content ID"):
+            SmtpInlineImage(
+                filename="diagram.png",
+                content_type="image/png",
+                data=b"image",
+                content_id="invalid content id",
+            )
+        with self.assertRaisesRegex(ValueError, "must be an image"):
+            SmtpInlineImage(
+                filename="notes.txt",
+                content_type="text/plain",
+                data=b"notes",
+                content_id="notes@ic-veilmail.local",
+            )
+
+    def test_rejects_inline_images_without_html_body(self):
+        image = SmtpInlineImage(
+            filename="diagram.png",
+            content_type="image/png",
+            data=b"image",
+            content_id="image-1@ic-veilmail.local",
+        )
+
+        with self.assertRaisesRegex(ValueError, "require an HTML body"):
+            send_smtp_message(
+                self.config,
+                to=["recipient@example.com"],
+                subject="Plain update",
+                body="Delivery complete.",
+                inline_images=[image],
             )
 
     def test_uses_implicit_tls_for_ssl_mode(self):

@@ -9,6 +9,7 @@ import threading
 import webbrowser
 from dataclasses import dataclass
 from email.utils import getaddresses
+from html.parser import HTMLParser
 from pathlib import Path
 from typing import Any
 
@@ -58,6 +59,7 @@ from hidemyemail_generator.outbox import (
     SMTP_SECURITY_MODES,
     SmtpAttachment,
     SmtpConfig,
+    SmtpInlineImage,
     check_smtp_connection,
     load_smtp_config,
     save_smtp_config,
@@ -77,6 +79,9 @@ MAX_SMTP_ATTACHMENT_COUNT = 10
 MAX_SMTP_ATTACHMENT_BYTES = 14 * 1024 * 1024
 MAX_SMTP_TOTAL_ATTACHMENT_BYTES = 14 * 1024 * 1024
 MAX_SMTP_REQUEST_BYTES = 32 * 1024 * 1024
+SMTP_INLINE_IMAGE_TYPES = frozenset(
+    {"image/gif", "image/jpeg", "image/png", "image/webp"}
+)
 VALID_REGIONS = {"global", "china"}
 SMTP_ADDRESS_RE = re.compile(r"^[^@\s,<>]+@[^@\s,<>]+\.[^@\s,<>]+$")
 
@@ -1329,39 +1334,79 @@ def _smtp_failure_detail(exc: Exception, config: SmtpConfig) -> str:
     return _external_error_detail(exc, config.password)
 
 
-def _smtp_attachments_from_payload(payload: dict[str, Any]) -> list[SmtpAttachment]:
-    raw_attachments = payload.get("attachments", [])
-    if raw_attachments is None:
+class _InlineImageReferenceParser(HTMLParser):
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self.content_ids: set[str] = set()
+
+    def handle_starttag(
+        self, tag: str, attrs: list[tuple[str, str | None]]
+    ) -> None:
+        if tag.lower() != "img":
+            return
+        source = next((value for name, value in attrs if name.lower() == "src"), None)
+        if source and source[:4].lower() == "cid:":
+            self.content_ids.add(source[4:])
+
+
+def _smtp_file_list(
+    payload: dict[str, Any], field: str, *, label: str, error_code: str
+) -> list[Any]:
+    values = payload.get(field, [])
+    if values is None:
         return []
-    if not isinstance(raw_attachments, list):
-        raise ApiError(400, "Attachments must be a list", "invalid_attachment")
-    if len(raw_attachments) > MAX_SMTP_ATTACHMENT_COUNT:
+    if not isinstance(values, list):
+        raise ApiError(400, f"{label} must be a list", error_code)
+    return values
+
+
+def _smtp_file_data(
+    raw_file: Any, *, label: str, error_code: str
+) -> tuple[str, str, bytes]:
+    if not isinstance(raw_file, dict):
+        raise ApiError(400, f"{label} must be an object", error_code)
+    filename = raw_file.get("name")
+    content_type = raw_file.get("type") or "application/octet-stream"
+    encoded = raw_file.get("data")
+    if not isinstance(filename, str) or not isinstance(content_type, str):
+        raise ApiError(400, f"{label} metadata is invalid", error_code)
+    if not isinstance(encoded, str):
+        raise ApiError(400, f"{label} data is invalid", error_code)
+    try:
+        data = base64.b64decode(encoded, validate=True)
+    except (binascii.Error, ValueError) as exc:
+        raise ApiError(
+            400, f"{label} data must be valid Base64", error_code
+        ) from exc
+    return filename, content_type, data
+
+
+def _smtp_message_files_from_payload(
+    payload: dict[str, Any], html_body: str | None
+) -> tuple[list[SmtpAttachment], list[SmtpInlineImage]]:
+    raw_attachments = _smtp_file_list(
+        payload, "attachments", label="Attachments", error_code="invalid_attachment"
+    )
+    raw_inline_images = _smtp_file_list(
+        payload,
+        "inlineImages",
+        label="Inline images",
+        error_code="invalid_inline_image",
+    )
+    if len(raw_attachments) + len(raw_inline_images) > MAX_SMTP_ATTACHMENT_COUNT:
         raise ApiError(
             400,
-            f"A message can include at most {MAX_SMTP_ATTACHMENT_COUNT} attachments",
+            f"A message can include at most {MAX_SMTP_ATTACHMENT_COUNT} files",
             "too_many_attachments",
         )
 
     attachments: list[SmtpAttachment] = []
+    inline_images: list[SmtpInlineImage] = []
     total_size = 0
     for raw_attachment in raw_attachments:
-        if not isinstance(raw_attachment, dict):
-            raise ApiError(400, "Attachment must be an object", "invalid_attachment")
-        filename = raw_attachment.get("name")
-        content_type = raw_attachment.get("type") or "application/octet-stream"
-        encoded = raw_attachment.get("data")
-        if not isinstance(filename, str) or not isinstance(content_type, str):
-            raise ApiError(
-                400, "Attachment metadata is invalid", "invalid_attachment"
-            )
-        if not isinstance(encoded, str):
-            raise ApiError(400, "Attachment data is invalid", "invalid_attachment")
-        try:
-            data = base64.b64decode(encoded, validate=True)
-        except (binascii.Error, ValueError) as exc:
-            raise ApiError(
-                400, "Attachment data must be valid Base64", "invalid_attachment"
-            ) from exc
+        filename, content_type, data = _smtp_file_data(
+            raw_attachment, label="Attachment", error_code="invalid_attachment"
+        )
         if len(data) > MAX_SMTP_ATTACHMENT_BYTES:
             raise ApiError(
                 400,
@@ -1385,7 +1430,58 @@ def _smtp_attachments_from_payload(payload: dict[str, Any]) -> list[SmtpAttachme
             )
         except ValueError as exc:
             raise ApiError(400, str(exc), "invalid_attachment") from exc
-    return attachments
+
+    for raw_image in raw_inline_images:
+        filename, content_type, data = _smtp_file_data(
+            raw_image, label="Inline image", error_code="invalid_inline_image"
+        )
+        content_id = raw_image.get("contentId")
+        if not isinstance(content_id, str):
+            raise ApiError(
+                400, "Inline image content ID is invalid", "invalid_inline_image"
+            )
+        if content_type.strip().lower() not in SMTP_INLINE_IMAGE_TYPES:
+            raise ApiError(
+                400,
+                "Inline image type must be GIF, JPEG, PNG, or WebP",
+                "invalid_inline_image",
+            )
+        if len(data) > MAX_SMTP_ATTACHMENT_BYTES:
+            raise ApiError(
+                400,
+                f'Inline image "{filename}" exceeds the per-file size limit',
+                "attachment_too_large",
+            )
+        total_size += len(data)
+        if total_size > MAX_SMTP_TOTAL_ATTACHMENT_BYTES:
+            raise ApiError(
+                400,
+                "Attachments and inline images exceed the total size limit",
+                "attachments_too_large",
+            )
+        try:
+            inline_images.append(
+                SmtpInlineImage(
+                    filename=filename,
+                    content_type=content_type,
+                    data=data,
+                    content_id=content_id,
+                )
+            )
+        except ValueError as exc:
+            raise ApiError(400, str(exc), "invalid_inline_image") from exc
+
+    parser = _InlineImageReferenceParser()
+    parser.feed(html_body or "")
+    parser.close()
+    provided_ids = {image.content_id for image in inline_images}
+    if parser.content_ids != provided_ids:
+        raise ApiError(
+            400,
+            "HTML inline image references do not match the supplied images",
+            "invalid_inline_reference",
+        )
+    return attachments, inline_images
 
 
 async def handle_smtp_config_get(request: web.Request) -> web.Response:
@@ -1452,7 +1548,7 @@ async def handle_smtp_send(request: web.Request) -> web.Response:
             raise ApiError(400, "HTML body is empty", "missing_field")
         if len(html_body) > MAX_SMTP_HTML_BODY_LENGTH:
             raise ApiError(400, "HTML body is too long", "invalid_field")
-    attachments = _smtp_attachments_from_payload(payload)
+    attachments, inline_images = _smtp_message_files_from_payload(payload, html_body)
 
     try:
         delivery = await asyncio.to_thread(
@@ -1465,6 +1561,7 @@ async def handle_smtp_send(request: web.Request) -> web.Response:
             body=body,
             html_body=html_body,
             attachments=attachments,
+            inline_images=inline_images,
         )
     except Exception as exc:
         detail = _smtp_failure_detail(exc, smtp_config)

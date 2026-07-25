@@ -23,6 +23,10 @@ SMTP_CONTENT_TYPE_RE = re.compile(
     r"^[a-z0-9][a-z0-9!#$&^_.+-]{0,126}/[a-z0-9][a-z0-9!#$&^_.+-]{0,126}$",
     re.IGNORECASE,
 )
+SMTP_CONTENT_ID_RE = re.compile(
+    r"^[a-z0-9][a-z0-9._-]{0,126}@[a-z0-9][a-z0-9.-]{0,126}$",
+    re.IGNORECASE,
+)
 
 
 @dataclass(frozen=True)
@@ -92,6 +96,22 @@ class SmtpAttachment:
             raise ValueError("Attachment data must be bytes")
         object.__setattr__(self, "filename", filename)
         object.__setattr__(self, "content_type", content_type)
+
+
+@dataclass(frozen=True)
+class SmtpInlineImage(SmtpAttachment):
+    content_id: str
+
+    def __post_init__(self) -> None:
+        super().__post_init__()
+        if not self.content_type.startswith("image/"):
+            raise ValueError("Inline content must be an image")
+        if not isinstance(self.content_id, str):
+            raise ValueError("Inline image content ID is invalid")
+        content_id = self.content_id.strip()
+        if not SMTP_CONTENT_ID_RE.fullmatch(content_id):
+            raise ValueError("Inline image content ID is invalid")
+        object.__setattr__(self, "content_id", content_id)
 
 
 def load_smtp_config(
@@ -203,6 +223,7 @@ def send_smtp_message(
     bcc: Iterable[str] = (),
     html_body: str | None = None,
     attachments: Iterable[SmtpAttachment] = (),
+    inline_images: Iterable[SmtpInlineImage] = (),
 ) -> SmtpDelivery:
     to_addresses = _clean_recipients(to)
     cc_addresses = _clean_recipients(cc)
@@ -219,6 +240,11 @@ def send_smtp_message(
     attachment_values = list(attachments)
     if not all(isinstance(item, SmtpAttachment) for item in attachment_values):
         raise ValueError("Attachments must be SmtpAttachment instances")
+    inline_image_values = list(inline_images)
+    if not all(isinstance(item, SmtpInlineImage) for item in inline_image_values):
+        raise ValueError("Inline images must be SmtpInlineImage instances")
+    if inline_image_values and html_body is None:
+        raise ValueError("Inline images require an HTML body")
 
     message = EmailMessage()
     sender_domain = config.username.rsplit("@", 1)[-1]
@@ -233,6 +259,17 @@ def send_smtp_message(
     message.set_content(body)
     if html_body is not None:
         message.add_alternative(html_body, subtype="html")
+        html_part = message.get_payload()[-1]
+        for image in inline_image_values:
+            maintype, subtype = image.content_type.split("/", 1)
+            html_part.add_related(
+                image.data,
+                maintype=maintype,
+                subtype=subtype,
+                cid=f"<{image.content_id}>",
+                disposition="inline",
+                filename=image.filename,
+            )
     for attachment in attachment_values:
         maintype, subtype = attachment.content_type.split("/", 1)
         message.add_attachment(

@@ -25,6 +25,12 @@ const COMPOSE_ATTACHMENT_LIMITS = Object.freeze({
   perFileBytes: 14 * 1024 * 1024,
   totalBytes: 14 * 1024 * 1024,
 });
+const COMPOSE_INLINE_IMAGE_TYPES = new Set([
+  "image/gif",
+  "image/jpeg",
+  "image/png",
+  "image/webp",
+]);
 const COMPOSE_ALLOWED_HTML_TAGS = new Set([
   "A",
   "B",
@@ -33,6 +39,7 @@ const COMPOSE_ALLOWED_HTML_TAGS = new Set([
   "DIV",
   "EM",
   "I",
+  "IMG",
   "LI",
   "OL",
   "P",
@@ -53,6 +60,7 @@ const COMPOSE_DISCARDED_HTML_TAGS = new Set([
 const COMPOSE_STATEFUL_COMMANDS = new Set([
   "bold",
   "italic",
+  "underline",
   "insertUnorderedList",
   "insertOrderedList",
 ]);
@@ -89,6 +97,8 @@ const state = {
   smtpSendRequestId: 0,
   composeMode: "text",
   composeAttachments: [],
+  composeInlineImages: [],
+  composeSelectionRange: null,
 };
 
 function byId(id) {
@@ -1787,12 +1797,23 @@ function composeAttachmentKey(file) {
   return `${file.name}\u0000${file.size}\u0000${file.lastModified}`;
 }
 
+function composeResourceFiles() {
+  return [
+    ...state.composeAttachments,
+    ...state.composeInlineImages.map((image) => image.file),
+  ];
+}
+
+function composeResourceBytes() {
+  return composeResourceFiles().reduce((total, file) => total + file.size, 0);
+}
+
 function renderComposeAttachments() {
   const files = state.composeAttachments;
-  const totalBytes = files.reduce((total, file) => total + file.size, 0);
+  const resourceCount = files.length + state.composeInlineImages.length;
   setText(
     "compose-attachment-summary",
-    `${files.length} / ${COMPOSE_ATTACHMENT_LIMITS.count} · ${formatComposeBytes(totalBytes)} / ${formatComposeBytes(COMPOSE_ATTACHMENT_LIMITS.totalBytes)}`,
+    `${resourceCount} / ${COMPOSE_ATTACHMENT_LIMITS.count} 个 · 正文图片 ${state.composeInlineImages.length} · ${formatComposeBytes(composeResourceBytes())} / ${formatComposeBytes(COMPOSE_ATTACHMENT_LIMITS.totalBytes)}`,
   );
 
   const list = byId("compose-attachment-list");
@@ -1828,16 +1849,19 @@ function renderComposeAttachments() {
 }
 
 function addComposeAttachments(selectedFiles) {
-  const knownFiles = new Set(state.composeAttachments.map(composeAttachmentKey));
-  let totalBytes = state.composeAttachments.reduce((total, file) => total + file.size, 0);
+  const knownFiles = new Set(composeResourceFiles().map(composeAttachmentKey));
+  let totalBytes = composeResourceBytes();
   let rejection = "";
 
   for (const file of selectedFiles) {
     if (knownFiles.has(composeAttachmentKey(file))) {
       continue;
     }
-    if (state.composeAttachments.length >= COMPOSE_ATTACHMENT_LIMITS.count) {
-      rejection = `每封邮件最多添加 ${COMPOSE_ATTACHMENT_LIMITS.count} 个附件`;
+    if (
+      state.composeAttachments.length + state.composeInlineImages.length
+      >= COMPOSE_ATTACHMENT_LIMITS.count
+    ) {
+      rejection = `每封邮件最多添加 ${COMPOSE_ATTACHMENT_LIMITS.count} 个文件`;
       break;
     }
     if (file.size > COMPOSE_ATTACHMENT_LIMITS.perFileBytes) {
@@ -1877,21 +1901,29 @@ function handleComposeAttachmentRemove(event) {
   renderComposeAttachments();
 }
 
-function readFileAsBase64(file) {
+function readFileAsDataUrl(file) {
   return new Promise((resolve, reject) => {
     const reader = new FileReader();
     reader.addEventListener("load", () => {
       const result = String(reader.result || "");
-      const separator = result.indexOf(",");
-      if (separator < 0) {
-        reject(new Error(`无法读取附件 ${file.name}`));
+      if (!result.startsWith("data:")) {
+        reject(new Error(`无法读取文件 ${file.name}`));
         return;
       }
-      resolve(result.slice(separator + 1));
+      resolve(result);
     });
-    reader.addEventListener("error", () => reject(new Error(`无法读取附件 ${file.name}`)));
+    reader.addEventListener("error", () => reject(new Error(`无法读取文件 ${file.name}`)));
     reader.readAsDataURL(file);
   });
+}
+
+async function readFileAsBase64(file) {
+  const dataUrl = await readFileAsDataUrl(file);
+  const separator = dataUrl.indexOf(",");
+  if (separator < 0) {
+    throw new Error(`无法读取文件 ${file.name}`);
+  }
+  return dataUrl.slice(separator + 1);
 }
 
 async function serializeComposeAttachments() {
@@ -1900,6 +1932,261 @@ async function serializeComposeAttachments() {
     type: file.type || "application/octet-stream",
     data: await readFileAsBase64(file),
   })));
+}
+
+function createComposeContentId() {
+  const token = typeof crypto.randomUUID === "function"
+    ? crypto.randomUUID()
+    : `${Date.now()}-${Math.random().toString(16).slice(2)}`;
+  return `image-${token}@ic-veilmail.local`;
+}
+
+function saveComposeSelection() {
+  const editor = byId("compose-rich-body");
+  const selection = window.getSelection();
+  if (!selection?.rangeCount || !editor.contains(selection.anchorNode)) {
+    return;
+  }
+  state.composeSelectionRange = selection.getRangeAt(0).cloneRange();
+}
+
+function composeInsertionRange() {
+  const editor = byId("compose-rich-body");
+  const saved = state.composeSelectionRange;
+  if (saved && editor.contains(saved.commonAncestorContainer)) {
+    return saved.cloneRange();
+  }
+  const range = document.createRange();
+  range.selectNodeContents(editor);
+  range.collapse(false);
+  return range;
+}
+
+function createComposeInlineImageNode(image) {
+  const figure = document.createElement("figure");
+  figure.className = "compose-inline-image";
+  figure.dataset.inlineImageId = image.contentId;
+  figure.contentEditable = "false";
+
+  const preview = document.createElement("img");
+  preview.src = image.previewUrl;
+  preview.alt = image.file.name;
+  preview.draggable = false;
+
+  const caption = document.createElement("figcaption");
+  const name = document.createElement("span");
+  name.textContent = image.file.name;
+  name.title = image.file.name;
+  const size = document.createElement("small");
+  size.textContent = formatComposeBytes(image.file.size);
+  caption.append(name, size);
+
+  const remove = document.createElement("button");
+  remove.className = "compose-inline-image-remove";
+  remove.type = "button";
+  remove.dataset.inlineImageRemove = image.contentId;
+  remove.title = `移除正文图片 ${image.file.name}`;
+  remove.setAttribute("aria-label", `移除正文图片 ${image.file.name}`);
+  remove.append(makeIcon("x"));
+
+  figure.append(preview, caption, remove);
+  return figure;
+}
+
+function insertComposeInlineImage(image) {
+  const editor = byId("compose-rich-body");
+  const range = composeInsertionRange();
+  const figure = createComposeInlineImageNode(image);
+  const spacer = document.createElement("p");
+  spacer.append(document.createElement("br"));
+  const fragment = document.createDocumentFragment();
+  fragment.append(figure, spacer);
+  range.deleteContents();
+  range.insertNode(fragment);
+
+  const nextRange = document.createRange();
+  nextRange.setStart(spacer, 0);
+  nextRange.collapse(true);
+  const selection = window.getSelection();
+  selection.removeAllRanges();
+  selection.addRange(nextRange);
+  state.composeSelectionRange = nextRange.cloneRange();
+  editor.focus({ preventScroll: true });
+  renderIcons(figure);
+}
+
+function removeComposeInlineImage(contentId, { removeNode = true } = {}) {
+  const index = state.composeInlineImages.findIndex(
+    (image) => image.contentId === contentId,
+  );
+  if (index < 0) {
+    return;
+  }
+  state.composeInlineImages.splice(index, 1);
+  if (removeNode) {
+    const node = Array.from(
+      byId("compose-rich-body").querySelectorAll("[data-inline-image-id]"),
+    ).find((candidate) => candidate.dataset.inlineImageId === contentId);
+    node?.remove();
+  }
+  renderComposeAttachments();
+}
+
+function reconcileComposeInlineImages() {
+  const visibleIds = new Set(
+    Array.from(
+      byId("compose-rich-body").querySelectorAll("[data-inline-image-id]"),
+    ).map((node) => node.dataset.inlineImageId),
+  );
+  state.composeInlineImages
+    .filter((image) => !visibleIds.has(image.contentId))
+    .forEach((image) => removeComposeInlineImage(image.contentId, { removeNode: false }));
+}
+
+function releaseComposeInlineImages() {
+  state.composeInlineImages = [];
+}
+
+function convertComposeInlineImagesToAttachments() {
+  if (!state.composeInlineImages.length) {
+    return;
+  }
+  const knownFiles = new Set(state.composeAttachments.map(composeAttachmentKey));
+  state.composeInlineImages.forEach((image) => {
+    const key = composeAttachmentKey(image.file);
+    if (!knownFiles.has(key)) {
+      state.composeAttachments.push(image.file);
+      knownFiles.add(key);
+    }
+  });
+  releaseComposeInlineImages();
+  byId("compose-rich-body").querySelectorAll("[data-inline-image-id]").forEach(
+    (node) => node.remove(),
+  );
+  renderComposeAttachments();
+  toast("正文图片已转为附件", "纯文本模式不支持行内图片");
+}
+
+async function addComposeInlineImages(selectedFiles) {
+  const knownFiles = new Set(composeResourceFiles().map(composeAttachmentKey));
+  let totalBytes = composeResourceBytes();
+  let rejection = "";
+
+  for (const file of selectedFiles) {
+    const contentType = String(file.type || "").toLowerCase();
+    if (!COMPOSE_INLINE_IMAGE_TYPES.has(contentType)) {
+      rejection ||= `${file.name} 不是受支持的正文图片`;
+      continue;
+    }
+    if (knownFiles.has(composeAttachmentKey(file))) {
+      continue;
+    }
+    if (
+      state.composeAttachments.length + state.composeInlineImages.length
+      >= COMPOSE_ATTACHMENT_LIMITS.count
+    ) {
+      rejection = `每封邮件最多添加 ${COMPOSE_ATTACHMENT_LIMITS.count} 个文件`;
+      break;
+    }
+    if (file.size > COMPOSE_ATTACHMENT_LIMITS.perFileBytes) {
+      rejection ||= `${file.name} 超过 ${formatComposeBytes(COMPOSE_ATTACHMENT_LIMITS.perFileBytes)} 单文件限制`;
+      continue;
+    }
+    if (totalBytes + file.size > COMPOSE_ATTACHMENT_LIMITS.totalBytes) {
+      rejection = `附件与正文图片总大小不能超过 ${formatComposeBytes(COMPOSE_ATTACHMENT_LIMITS.totalBytes)}`;
+      break;
+    }
+
+    let previewUrl;
+    try {
+      previewUrl = await readFileAsDataUrl(file);
+    } catch (error) {
+      rejection ||= error.message;
+      continue;
+    }
+    const image = {
+      base64Data: previewUrl.slice(previewUrl.indexOf(",") + 1),
+      contentId: createComposeContentId(),
+      file,
+      previewUrl,
+    };
+    state.composeInlineImages.push(image);
+    knownFiles.add(composeAttachmentKey(file));
+    totalBytes += file.size;
+    insertComposeInlineImage(image);
+  }
+
+  renderComposeAttachments();
+  if (rejection) {
+    toast("正文图片未插入", rejection, "error");
+  }
+}
+
+function handleComposeInlineImageInput(event) {
+  const files = Array.from(event.target.files || []);
+  event.target.value = "";
+  void addComposeInlineImages(files);
+}
+
+function handleComposeInlineImageRemove(event) {
+  const button = event.target.closest("[data-inline-image-remove]");
+  if (!button || state.smtpSending) {
+    return;
+  }
+  removeComposeInlineImage(button.dataset.inlineImageRemove);
+  byId("compose-rich-body").focus({ preventScroll: true });
+}
+
+function handleComposeEditorPaste(event) {
+  const files = Array.from(event.clipboardData?.files || []);
+  if (!files.some((file) => file.type.startsWith("image/"))) {
+    return;
+  }
+  event.preventDefault();
+  saveComposeSelection();
+  void addComposeInlineImages(files);
+}
+
+function handleComposeEditorDragOver(event) {
+  if (!Array.from(event.dataTransfer?.types || []).includes("Files")) {
+    return;
+  }
+  event.preventDefault();
+  event.dataTransfer.dropEffect = "copy";
+  byId("compose-rich-body").classList.add("is-dragging");
+}
+
+function handleComposeEditorDragLeave(event) {
+  const editor = byId("compose-rich-body");
+  if (!event.relatedTarget || !editor.contains(event.relatedTarget)) {
+    editor.classList.remove("is-dragging");
+  }
+}
+
+function handleComposeEditorDrop(event) {
+  const files = Array.from(event.dataTransfer?.files || []);
+  if (!files.length) {
+    return;
+  }
+  event.preventDefault();
+  const editor = byId("compose-rich-body");
+  editor.classList.remove("is-dragging");
+  const range = document.caretRangeFromPoint?.(event.clientX, event.clientY);
+  if (range && editor.contains(range.commonAncestorContainer)) {
+    state.composeSelectionRange = range.cloneRange();
+  } else {
+    saveComposeSelection();
+  }
+  void addComposeInlineImages(files);
+}
+
+function serializeComposeInlineImages() {
+  return state.composeInlineImages.map((image) => ({
+    name: image.file.name,
+    type: image.file.type,
+    contentId: image.contentId,
+    data: image.base64Data,
+  }));
 }
 
 function plainTextToComposeHtml(value) {
@@ -1925,6 +2212,20 @@ function normalizeComposeLink(value) {
 function sanitizeComposeHtml() {
   const template = document.createElement("template");
   template.innerHTML = byId("compose-rich-body").innerHTML;
+  const imagesById = new Map(
+    state.composeInlineImages.map((image) => [image.contentId, image]),
+  );
+
+  template.content.querySelectorAll("figure[data-inline-image-id]").forEach((figure) => {
+    const image = imagesById.get(figure.dataset.inlineImageId);
+    if (!image) {
+      figure.remove();
+      return;
+    }
+    const outgoingImage = document.createElement("img");
+    outgoingImage.dataset.inlineImageId = image.contentId;
+    figure.replaceWith(outgoingImage);
+  });
 
   const cleanNode = (node) => {
     if (node.nodeType === Node.COMMENT_NODE) {
@@ -1941,6 +2242,22 @@ function sanitizeComposeHtml() {
     if (!COMPOSE_ALLOWED_HTML_TAGS.has(node.tagName)) {
       Array.from(node.childNodes).forEach(cleanNode);
       node.replaceWith(...Array.from(node.childNodes));
+      return;
+    }
+
+    if (node.tagName === "IMG") {
+      const image = imagesById.get(node.dataset.inlineImageId);
+      Array.from(node.attributes).forEach((attribute) => node.removeAttribute(attribute.name));
+      if (!image) {
+        node.remove();
+        return;
+      }
+      node.setAttribute("src", `cid:${image.contentId}`);
+      node.setAttribute("alt", image.file.name);
+      node.setAttribute(
+        "style",
+        "display:block;max-width:100%;height:auto;margin:12px 0;",
+      );
       return;
     }
 
@@ -1993,6 +2310,7 @@ function setComposeMode(mode, { sync = true } = {}) {
       editor.innerHTML = plainTextToComposeHtml(textarea.value);
     } else {
       textarea.value = composeRichPlainText();
+      convertComposeInlineImagesToAttachments();
     }
   }
 
@@ -2006,6 +2324,7 @@ function setComposeMode(mode, { sync = true } = {}) {
   byId("compose-mode-text").setAttribute("aria-pressed", String(!richMode));
   byId("compose-mode-html").setAttribute("aria-pressed", String(richMode));
   byId("compose-body-error").hidden = true;
+  state.composeSelectionRange = null;
   updateComposeToolbarState();
 }
 
@@ -2013,7 +2332,7 @@ function executeComposeCommand(button) {
   const command = button.dataset.composeCommand;
   const editor = byId("compose-rich-body");
   editor.focus();
-  let value = null;
+  let value = button.dataset.composeValue || null;
   if (command === "createLink") {
     const selection = window.getSelection();
     if (!selection || selection.isCollapsed || !editor.contains(selection.anchorNode)) {
@@ -2037,8 +2356,10 @@ function executeComposeCommand(button) {
 
 function resetComposeForm() {
   byId("compose-form").reset();
+  releaseComposeInlineImages();
   byId("compose-rich-body").replaceChildren();
   state.composeAttachments = [];
+  state.composeSelectionRange = null;
   setComposeMode("text", { sync: false });
   renderComposeAttachments();
 }
@@ -2089,12 +2410,16 @@ function setComposeSending(sending) {
     "contenteditable",
     String(!sending && state.composeMode === "html"),
   );
+  byId("compose-rich-body").classList.remove("is-dragging");
   byId("send-email-button").classList.toggle("is-loading", sending);
 }
 
 async function handleSmtpSend(event) {
   event.preventDefault();
   const richMode = state.composeMode === "html";
+  if (richMode) {
+    reconcileComposeInlineImages();
+  }
   const plainBody = richMode ? composeRichPlainText() : byId("smtp-body").value;
   if (!plainBody.trim()) {
     byId("compose-body-error").hidden = false;
@@ -2116,7 +2441,14 @@ async function handleSmtpSend(event) {
   let result;
   setComposeSending(true);
   try {
-    body.attachments = await serializeComposeAttachments();
+    const [attachments, inlineImages] = await Promise.all([
+      serializeComposeAttachments(),
+      richMode ? serializeComposeInlineImages() : Promise.resolve([]),
+    ]);
+    body.attachments = attachments;
+    if (richMode) {
+      body.inlineImages = inlineImages;
+    }
     result = await api("/api/smtp/send", {
       method: "POST",
       body,
@@ -2290,6 +2622,17 @@ function bindActions() {
   byId("compose-cancel-button").addEventListener("click", closeCompose);
   byId("compose-mode-text").addEventListener("click", () => setComposeMode("text"));
   byId("compose-mode-html").addEventListener("click", () => setComposeMode("html"));
+  byId("compose-inline-image-button").addEventListener("mousedown", (event) => {
+    event.preventDefault();
+    saveComposeSelection();
+  });
+  byId("compose-inline-image-button").addEventListener("click", () => {
+    byId("compose-inline-image-input").click();
+  });
+  byId("compose-inline-image-input").addEventListener(
+    "change",
+    handleComposeInlineImageInput,
+  );
   byId("compose-add-attachment").addEventListener("click", () => {
     byId("compose-attachment-input").click();
   });
@@ -2300,15 +2643,31 @@ function bindActions() {
   });
   byId("compose-rich-body").addEventListener("input", () => {
     byId("compose-body-error").hidden = true;
+    reconcileComposeInlineImages();
+    saveComposeSelection();
     updateComposeToolbarState();
   });
-  byId("compose-rich-body").addEventListener("keyup", updateComposeToolbarState);
-  byId("compose-rich-body").addEventListener("mouseup", updateComposeToolbarState);
+  byId("compose-rich-body").addEventListener("click", handleComposeInlineImageRemove);
+  byId("compose-rich-body").addEventListener("paste", handleComposeEditorPaste);
+  byId("compose-rich-body").addEventListener("dragover", handleComposeEditorDragOver);
+  byId("compose-rich-body").addEventListener("dragleave", handleComposeEditorDragLeave);
+  byId("compose-rich-body").addEventListener("drop", handleComposeEditorDrop);
+  byId("compose-rich-body").addEventListener("keyup", () => {
+    saveComposeSelection();
+    updateComposeToolbarState();
+  });
+  byId("compose-rich-body").addEventListener("mouseup", () => {
+    saveComposeSelection();
+    updateComposeToolbarState();
+  });
   document.querySelectorAll("[data-compose-command]").forEach((button) => {
     button.addEventListener("mousedown", (event) => event.preventDefault());
     button.addEventListener("click", () => executeComposeCommand(button));
   });
-  document.addEventListener("selectionchange", updateComposeToolbarState);
+  document.addEventListener("selectionchange", () => {
+    saveComposeSelection();
+    updateComposeToolbarState();
+  });
   byId("compose-dialog").addEventListener("cancel", (event) => {
     if (state.smtpSending) {
       event.preventDefault();

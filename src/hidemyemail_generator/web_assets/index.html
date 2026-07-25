@@ -7,10 +7,10 @@
     <meta name="color-scheme" content="light dark">
     <meta name="theme-color" content="#f4f6f8">
     <title>IC-VeilMail | 本地控制台</title>
-    <link rel="icon" href="/assets/favicon.svg?v=2.0.0-25" type="image/svg+xml">
-    <link rel="stylesheet" href="/assets/app.css?v=2.0.0-25">
+    <link rel="icon" href="/assets/favicon.svg?v=2.0.0-26" type="image/svg+xml">
+    <link rel="stylesheet" href="/assets/app.css?v=2.0.0-26">
     <script src="/assets/vendor/lucide.min.js" defer></script>
-    <script src="/assets/app.js?v=2.0.0-25" defer></script>
+    <script src="/assets/app.js?v=2.0.0-26" defer></script>
   </head>
   <body>
     <a class="skip-link" href="#main-content">跳到主要内容</a>
@@ -668,6 +668,9 @@
               <button class="compose-tool-button" type="button" data-compose-command="italic" title="斜体" aria-label="斜体" aria-pressed="false">
                 <i data-lucide="italic" aria-hidden="true"></i>
               </button>
+              <button class="compose-tool-button" type="button" data-compose-command="underline" title="下划线" aria-label="下划线" aria-pressed="false">
+                <i data-lucide="underline" aria-hidden="true"></i>
+              </button>
               <button class="compose-tool-button" type="button" data-compose-command="insertUnorderedList" title="项目列表" aria-label="项目列表" aria-pressed="false">
                 <i data-lucide="list" aria-hidden="true"></i>
               </button>
@@ -677,9 +680,16 @@
               <button class="compose-tool-button" type="button" data-compose-command="createLink" title="插入链接" aria-label="插入链接">
                 <i data-lucide="link" aria-hidden="true"></i>
               </button>
+              <button class="compose-tool-button" type="button" data-compose-command="formatBlock" data-compose-value="blockquote" title="引用" aria-label="引用">
+                <i data-lucide="quote" aria-hidden="true"></i>
+              </button>
+              <button class="compose-tool-button" id="compose-inline-image-button" type="button" title="插入正文图片" aria-label="插入正文图片">
+                <i data-lucide="image-plus" aria-hidden="true"></i>
+              </button>
               <button class="compose-tool-button" type="button" data-compose-command="removeFormat" title="清除格式" aria-label="清除格式">
                 <i data-lucide="remove-formatting" aria-hidden="true"></i>
               </button>
+              <input class="sr-only" id="compose-inline-image-input" type="file" accept="image/png,image/jpeg,image/gif,image/webp" multiple tabindex="-1" aria-label="选择正文图片">
             </div>
             <textarea id="smtp-body" name="body" rows="10" maxlength="1000000" aria-labelledby="compose-body-label" required></textarea>
             <div class="compose-rich-body" id="compose-rich-body" role="textbox" aria-multiline="true" aria-labelledby="compose-body-label" contenteditable="false" data-placeholder="输入邮件正文" hidden></div>
@@ -689,7 +699,7 @@
             <div class="compose-attachments-heading">
               <div>
                 <span id="compose-attachments-label">附件</span>
-                <small id="compose-attachment-summary" aria-live="polite">0 / 10 · 0 B / 14 MB</small>
+                <small id="compose-attachment-summary" aria-live="polite">0 / 10 个 · 正文图片 0 · 0 B / 14 MB</small>
               </div>
               <button class="button button-secondary" id="compose-add-attachment" type="button">
                 <i data-lucide="paperclip" aria-hidden="true"></i>

@@ -24,6 +24,7 @@ from hidemyemail_generator.inbox import (
 from hidemyemail_generator.outbox import (
     SmtpAttachment,
     SmtpDelivery,
+    SmtpInlineImage,
     load_smtp_config,
 )
 from hidemyemail_generator.web import (
@@ -114,17 +115,19 @@ class WebApplicationTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("<strong>IC-VeilMail</strong>", page)
         self.assertIn('data-lucide="cloud"', page)
         self.assertNotIn('data-lucide="shield-check"', page)
-        self.assertIn('/assets/favicon.svg?v=2.0.0-25', page)
+        self.assertIn('/assets/favicon.svg?v=2.0.0-26', page)
         self.assertIn('id="smtp-config-form"', page)
         self.assertIn('id="compose-dialog"', page)
         self.assertIn('id="compose-rich-body"', page)
         self.assertIn('id="compose-attachment-input"', page)
-        self.assertIn("0 / 10 · 0 B / 14 MB", page)
+        self.assertIn('id="compose-inline-image-input"', page)
+        self.assertIn('id="compose-inline-image-button"', page)
+        self.assertIn("0 / 10 个 · 正文图片 0 · 0 B / 14 MB", page)
         self.assertIn('id="imap-trash-folder"', page)
         self.assertIn('id="message-resolution-dialog"', page)
         self.assertIn('id="message-detail-dialog"', page)
-        self.assertIn('/assets/app.css?v=2.0.0-25', page)
-        self.assertIn('/assets/app.js?v=2.0.0-25', page)
+        self.assertIn('/assets/app.css?v=2.0.0-26', page)
+        self.assertIn('/assets/app.js?v=2.0.0-26', page)
         self.assertIn('id="message-search"', page)
         self.assertIn('aria-label="搜索邮件"', page)
         self.assertIn('id="select-all-messages"', page)
@@ -190,6 +193,11 @@ class WebApplicationTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertRegex(
             stylesheet,
+            r"(?s)\.compose-inline-image-remove\s*\{[^}]*"
+            r"width:\s*44px;[^}]*height:\s*44px;",
+        )
+        self.assertRegex(
+            stylesheet,
             r"(?s)#cookie-content\s*\{[^}]*min-height:\s*196px;",
         )
         self.assertRegex(
@@ -204,6 +212,9 @@ class WebApplicationTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn('/api/addresses/label', script)
         self.assertIn('/api/icloud/addresses/label', script)
         self.assertIn('theme-toggle-label', script)
+        self.assertIn('handleComposeEditorPaste', script)
+        self.assertIn('handleComposeEditorDrop', script)
+        self.assertIn('body.inlineImages = inlineImages', script)
 
     async def test_status_initializes_empty_local_store(self):
         response = await self.client.get("/api/status")
@@ -827,12 +838,23 @@ class WebApplicationTests(unittest.IsolatedAsyncioTestCase):
                     "bcc": "hidden@example.com",
                     "subject": "Status update",
                     "body": "Delivery complete.",
-                    "htmlBody": "<p>Delivery <strong>complete</strong>.</p>",
+                    "htmlBody": (
+                        '<p>Delivery <strong>complete</strong>.</p>'
+                        '<img src="cid:image-1@ic-veilmail.local" alt="diagram.png">'
+                    ),
                     "attachments": [
                         {
                             "name": "notes.txt",
                             "type": "text/plain",
                             "data": base64.b64encode(b"Release notes").decode("ascii"),
+                        }
+                    ],
+                    "inlineImages": [
+                        {
+                            "name": "diagram.png",
+                            "type": "image/png",
+                            "contentId": "image-1@ic-veilmail.local",
+                            "data": base64.b64encode(b"Inline image").decode("ascii"),
                         }
                     ],
                 },
@@ -847,7 +869,10 @@ class WebApplicationTests(unittest.IsolatedAsyncioTestCase):
         sender.assert_called_once()
         self.assertEqual(
             sender.call_args.kwargs["html_body"],
-            "<p>Delivery <strong>complete</strong>.</p>",
+            (
+                '<p>Delivery <strong>complete</strong>.</p>'
+                '<img src="cid:image-1@ic-veilmail.local" alt="diagram.png">'
+            ),
         )
         self.assertEqual(
             sender.call_args.kwargs["attachments"],
@@ -856,6 +881,17 @@ class WebApplicationTests(unittest.IsolatedAsyncioTestCase):
                     filename="notes.txt",
                     content_type="text/plain",
                     data=b"Release notes",
+                )
+            ],
+        )
+        self.assertEqual(
+            sender.call_args.kwargs["inline_images"],
+            [
+                SmtpInlineImage(
+                    filename="diagram.png",
+                    content_type="image/png",
+                    data=b"Inline image",
+                    content_id="image-1@ic-veilmail.local",
                 )
             ],
         )
@@ -894,6 +930,58 @@ class WebApplicationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(payload["error"]["code"], "invalid_attachment")
         sender.assert_not_called()
 
+    async def test_rejects_invalid_or_unmatched_inline_images_before_delivery(self):
+        await self.client.put(
+            "/api/smtp/config",
+            json={
+                "host": "smtp.mail.me.com",
+                "port": 587,
+                "username": "person@icloud.com",
+                "password": "app-password",
+                "security": "starttls",
+            },
+        )
+        image = {
+            "name": "diagram.png",
+            "type": "image/png",
+            "contentId": "image-1@ic-veilmail.local",
+            "data": base64.b64encode(b"Inline image").decode("ascii"),
+        }
+
+        with patch("hidemyemail_generator.web.send_smtp_message") as sender:
+            response = await self.client.post(
+                "/api/smtp/send",
+                json={
+                    "to": "recipient@example.com",
+                    "subject": "Status update",
+                    "body": "Delivery complete.",
+                    "htmlBody": '<p>Delivery complete.</p><img src="cid:other@id.local">',
+                    "inlineImages": [image],
+                },
+            )
+        payload = await response.json()
+        self.assertEqual(response.status, 400)
+        self.assertEqual(payload["error"]["code"], "invalid_inline_reference")
+        sender.assert_not_called()
+
+        image["type"] = "image/svg+xml"
+        response = await self.client.post(
+            "/api/smtp/send",
+            json={
+                "to": "recipient@example.com",
+                "subject": "Status update",
+                "body": "Delivery complete.",
+                "htmlBody": (
+                    '<p>Delivery complete.</p>'
+                    '<img src="cid:image-1@ic-veilmail.local">'
+                ),
+                "inlineImages": [image],
+            },
+        )
+        payload = await response.json()
+        self.assertEqual(response.status, 400)
+        self.assertEqual(payload["error"]["code"], "invalid_inline_image")
+
     async def test_rejects_smtp_attachment_limits_before_delivery(self):
         await self.client.put(
             "/api/smtp/config",
@@ -910,6 +998,12 @@ class WebApplicationTests(unittest.IsolatedAsyncioTestCase):
             "type": "text/plain",
             "data": base64.b64encode(b"1234").decode("ascii"),
         }
+        inline_image = {
+            "name": "diagram.png",
+            "type": "image/png",
+            "contentId": "image-1@ic-veilmail.local",
+            "data": base64.b64encode(b"5678").decode("ascii"),
+        }
 
         with patch("hidemyemail_generator.web.MAX_SMTP_ATTACHMENT_COUNT", 1):
             response = await self.client.post(
@@ -918,7 +1012,9 @@ class WebApplicationTests(unittest.IsolatedAsyncioTestCase):
                     "to": "recipient@example.com",
                     "subject": "Status update",
                     "body": "Delivery complete.",
-                    "attachments": [attachment, attachment],
+                    "htmlBody": '<img src="cid:image-1@ic-veilmail.local">',
+                    "attachments": [attachment],
+                    "inlineImages": [inline_image],
                 },
             )
         payload = await response.json()
@@ -939,14 +1035,16 @@ class WebApplicationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(response.status, 400)
         self.assertEqual(payload["error"]["code"], "attachment_too_large")
 
-        with patch("hidemyemail_generator.web.MAX_SMTP_TOTAL_ATTACHMENT_BYTES", 3):
+        with patch("hidemyemail_generator.web.MAX_SMTP_TOTAL_ATTACHMENT_BYTES", 7):
             response = await self.client.post(
                 "/api/smtp/send",
                 json={
                     "to": "recipient@example.com",
                     "subject": "Status update",
                     "body": "Delivery complete.",
+                    "htmlBody": '<img src="cid:image-1@ic-veilmail.local">',
                     "attachments": [attachment],
+                    "inlineImages": [inline_image],
                 },
             )
         payload = await response.json()
