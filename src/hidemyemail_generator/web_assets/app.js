@@ -80,6 +80,7 @@ const state = {
   messageLoading: false,
   messageLoadError: false,
   messageDetailRequestId: 0,
+  currentMessageDetail: null,
   selectedMessageIds: new Set(),
   addresses: [],
   messages: [],
@@ -95,6 +96,9 @@ const state = {
   smtpConfig: { configured: false },
   smtpSending: false,
   smtpSendRequestId: 0,
+  composeTransport: "smtp",
+  composeReplyMessageId: null,
+  composeReplyDetail: null,
   composeMode: "text",
   composeAttachments: [],
   composeInlineImages: [],
@@ -1246,6 +1250,19 @@ function makeMessageActions(row) {
     return actions;
   }
 
+  if (row.hme_address && row.sender) {
+    const replyButton = makeMessageActionButton(
+      "reply",
+      "回复",
+      `使用隐藏地址回复“${targetLabel}”`,
+      "reply-message-button",
+      () => openReplyFromRow(row),
+    );
+    replyButton.dataset.messageId = String(row.id);
+    replyButton.dataset.messageAction = "reply";
+    actions.appendChild(replyButton);
+  }
+
   if (row.operation_action === "trash" || (!row.operation_action && !messageIsInTrash(row))) {
     const trashButton = makeMessageActionButton(
       "archive-x",
@@ -1275,6 +1292,7 @@ function makeMessageActions(row) {
 
 function closeMessageDetail() {
   state.messageDetailRequestId += 1;
+  state.currentMessageDetail = null;
   const dialog = byId("message-detail-dialog");
   if (typeof dialog.close === "function" && dialog.open) {
     dialog.close();
@@ -1299,6 +1317,12 @@ function populateMessageDetail(row, { loading = false } = {}) {
   setText("message-detail-body", body, "(无正文)");
   byId("message-detail-copy-body").disabled = loading || !row.body;
   byId("message-detail-note").hidden = loading || row.body_complete !== false;
+  const replyButton = byId("message-detail-reply-button");
+  replyButton.disabled = loading || !row.can_reply_via_hme;
+  replyButton.title = row.can_reply_via_hme
+    ? "使用原隐藏地址回复"
+    : "这封邮件没有可用的隐藏地址回复路由";
+  state.currentMessageDetail = loading ? null : row;
 }
 
 async function openMessageDetail(row) {
@@ -1328,6 +1352,15 @@ async function openMessageDetail(row) {
     byId("message-detail-copy-body").disabled = true;
     byId("message-detail-note").hidden = true;
     toast("邮件详情加载失败", error.message, "error");
+  }
+}
+
+async function openReplyFromRow(row) {
+  try {
+    const detail = await api(`/api/messages/${encodeURIComponent(row.id)}`);
+    openReplyCompose(detail);
+  } catch (error) {
+    toast("无法回复邮件", error.message, "error");
   }
 }
 
@@ -1717,12 +1750,84 @@ async function handleInboxConfigSave(event) {
   }
 }
 
+function icloudComposeAvailable() {
+  return Boolean(state.status?.cookie?.configured && state.status?.cookie?.authorized);
+}
+
+function preferredComposeTransport() {
+  if (state.smtpConfig?.configured) {
+    return "smtp";
+  }
+  return icloudComposeAvailable() ? "icloud" : "smtp";
+}
+
+function setComposeTransport(transport, { force = false } = {}) {
+  if (transport !== "smtp" && transport !== "icloud") {
+    return false;
+  }
+  const available = transport === "smtp"
+    ? Boolean(state.smtpConfig?.configured)
+    : icloudComposeAvailable();
+  if (!available && !force) {
+    toast(
+      transport === "smtp" ? "SMTP 尚未配置" : "iCloud Cookie 不可用",
+      transport === "smtp" ? "请先保存 SMTP 发件账户" : "请重新获取 iCloud 登录态",
+      "error",
+    );
+    return false;
+  }
+  if (
+    transport === "icloud"
+    && !force
+    && (state.composeAttachments.length || state.composeInlineImages.length)
+  ) {
+    toast("无法切换发件通道", "请先移除附件和正文图片", "error");
+    return false;
+  }
+
+  state.composeTransport = transport;
+  const hiddenMode = transport === "icloud";
+  const replyLocked = Boolean(state.composeReplyMessageId);
+  byId("compose-transport-smtp").setAttribute("aria-pressed", String(!hiddenMode));
+  byId("compose-transport-icloud").setAttribute("aria-pressed", String(hiddenMode));
+  byId("compose-transport-smtp").disabled = (
+    state.smtpSending || replyLocked || !state.smtpConfig?.configured
+  );
+  byId("compose-transport-icloud").disabled = (
+    state.smtpSending || replyLocked || !icloudComposeAvailable()
+  );
+  byId("compose-copy-fields").hidden = hiddenMode;
+  byId("smtp-cc").disabled = state.smtpSending || hiddenMode;
+  byId("smtp-bcc").disabled = state.smtpSending || hiddenMode;
+  byId("compose-attachments").hidden = hiddenMode;
+  byId("compose-inline-image-button").hidden = hiddenMode;
+  byId("compose-inline-image-input").disabled = state.smtpSending || hiddenMode;
+  byId("smtp-to").readOnly = replyLocked;
+  setText("compose-kicker", hiddenMode ? "ICLOUD HIDE MY EMAIL" : "SMTP OUTBOX");
+  setText("compose-title", replyLocked ? "回复邮件" : "写邮件");
+  setText("compose-sender-label", hiddenMode ? "隐藏发件地址" : "发件账户");
+  setText(
+    "compose-sender-account",
+    hiddenMode
+      ? (state.composeReplyDetail?.hme_address || "iCloud 自动匹配")
+      : state.smtpConfig?.account,
+    hiddenMode ? "iCloud 自动匹配" : "未配置",
+  );
+  return true;
+}
+
 function updateComposeAvailability() {
-  const config = state.smtpConfig || { configured: false };
-  setText("compose-sender-account", config.account, "未配置");
+  const hasTransport = Boolean(state.smtpConfig?.configured || icloudComposeAvailable());
   document.querySelectorAll("[data-open-compose]").forEach((button) => {
-    button.title = config.configured ? "写邮件" : "请先配置 SMTP";
+    button.title = hasTransport ? "写邮件" : "请先配置 SMTP 或 iCloud Cookie";
   });
+  const currentAvailable = state.composeTransport === "smtp"
+    ? Boolean(state.smtpConfig?.configured)
+    : icloudComposeAvailable();
+  setComposeTransport(
+    currentAvailable ? state.composeTransport : preferredComposeTransport(),
+    { force: true },
+  );
 }
 
 async function loadSmtpConfig() {
@@ -2360,22 +2465,29 @@ function resetComposeForm() {
   byId("compose-rich-body").replaceChildren();
   state.composeAttachments = [];
   state.composeSelectionRange = null;
+  state.composeReplyMessageId = null;
+  state.composeReplyDetail = null;
+  byId("smtp-to").readOnly = false;
   setComposeMode("text", { sync: false });
   renderComposeAttachments();
+  setComposeTransport(preferredComposeTransport(), { force: true });
 }
 
 function openCompose() {
-  if (!state.smtpConfig?.configured) {
+  if (!state.smtpConfig?.configured && !icloudComposeAvailable()) {
     setView("settings");
-    toast("SMTP 尚未配置", "保存发件账户后即可写邮件", "error");
+    toast("尚无可用发件通道", "请配置 SMTP 或重新获取 iCloud Cookie", "error");
     window.setTimeout(() => {
-      byId("smtp-settings-title").closest(".settings-section").scrollIntoView({
+      byId("settings-cookie-status").closest(".settings-section").scrollIntoView({
         behavior: "smooth",
         block: "start",
       });
-      byId("smtp-host").focus({ preventScroll: true });
+      byId("cookie-content").focus({ preventScroll: true });
     }, 0);
     return;
+  }
+  if (state.composeReplyMessageId) {
+    resetComposeForm();
   }
   updateComposeAvailability();
   const dialog = byId("compose-dialog");
@@ -2385,6 +2497,56 @@ function openCompose() {
     dialog.setAttribute("open", "");
   }
   byId("smtp-to").focus();
+}
+
+function replySubject(subject) {
+  const value = subject || "(无主题)";
+  return /^(?:re|回复)\s*[:：]/i.test(value) ? value : `Re: ${value}`;
+}
+
+function quotedReplyBody(detail) {
+  const lines = String(detail.body || detail.body_preview || "")
+    .replace(/\r\n/g, "\n")
+    .replace(/\r/g, "\n")
+    .split("\n")
+    .map((line) => `> ${line}`)
+    .join("\n");
+  const header = [
+    "--- 原邮件 ---",
+    `发件人：${detail.sender || "-"}`,
+    `时间：${formatFullTime(detail.received_at)}`,
+    `主题：${detail.subject || "(无主题)"}`,
+  ].join("\n");
+  return `\n\n\n${header}\n${lines}`;
+}
+
+function openReplyCompose(detail) {
+  if (!detail?.can_reply_via_hme || !detail.reply_recipient) {
+    toast("无法回复邮件", "这封邮件没有可用的隐藏地址回复路由", "error");
+    return;
+  }
+  if (!icloudComposeAvailable()) {
+    setView("settings");
+    toast("iCloud Cookie 不可用", "重新获取登录态后即可使用隐藏地址回复", "error");
+    return;
+  }
+  closeMessageDetail();
+  resetComposeForm();
+  state.composeReplyMessageId = detail.id;
+  state.composeReplyDetail = detail;
+  setComposeTransport("icloud", { force: true });
+  byId("smtp-to").value = detail.reply_recipient;
+  byId("smtp-subject").value = replySubject(detail.subject);
+  byId("smtp-body").value = quotedReplyBody(detail);
+
+  const dialog = byId("compose-dialog");
+  if (typeof dialog.showModal === "function") {
+    dialog.showModal();
+  } else {
+    dialog.setAttribute("open", "");
+  }
+  byId("smtp-body").focus();
+  byId("smtp-body").setSelectionRange(0, 0);
 }
 
 function closeCompose() {
@@ -2412,13 +2574,21 @@ function setComposeSending(sending) {
   );
   byId("compose-rich-body").classList.remove("is-dragging");
   byId("send-email-button").classList.toggle("is-loading", sending);
+  setComposeTransport(state.composeTransport, { force: true });
 }
 
-async function handleSmtpSend(event) {
+async function handleComposeSend(event) {
   event.preventDefault();
   const richMode = state.composeMode === "html";
   if (richMode) {
     reconcileComposeInlineImages();
+  }
+  if (
+    state.composeTransport === "icloud"
+    && (state.composeAttachments.length || state.composeInlineImages.length)
+  ) {
+    toast("隐藏地址暂不支持图片或附件", "移除文件后再发送，或改用 SMTP", "error");
+    return;
   }
   const plainBody = richMode ? composeRichPlainText() : byId("smtp-body").value;
   if (!plainBody.trim()) {
@@ -2437,19 +2607,28 @@ async function handleSmtpSend(event) {
   if (richMode) {
     body.htmlBody = sanitizeComposeHtml();
   }
+  if (state.composeReplyMessageId) {
+    body.replyMessageId = state.composeReplyMessageId;
+  }
+  body.region = state.region;
   const requestId = ++state.smtpSendRequestId;
   let result;
   setComposeSending(true);
   try {
-    const [attachments, inlineImages] = await Promise.all([
-      serializeComposeAttachments(),
-      richMode ? serializeComposeInlineImages() : Promise.resolve([]),
-    ]);
-    body.attachments = attachments;
-    if (richMode) {
-      body.inlineImages = inlineImages;
+    if (state.composeTransport === "smtp") {
+      const [attachments, inlineImages] = await Promise.all([
+        serializeComposeAttachments(),
+        richMode ? serializeComposeInlineImages() : Promise.resolve([]),
+      ]);
+      body.attachments = attachments;
+      if (richMode) {
+        body.inlineImages = inlineImages;
+      }
     }
-    result = await api("/api/smtp/send", {
+    const endpoint = state.composeTransport === "icloud"
+      ? "/api/icloud/mail/send"
+      : "/api/smtp/send";
+    result = await api(endpoint, {
       method: "POST",
       body,
     });
@@ -2464,7 +2643,7 @@ async function handleSmtpSend(event) {
   if (requestId !== state.smtpSendRequestId) {
     return;
   }
-  if (result.rejected) {
+  if (state.composeTransport === "smtp" && result.rejected) {
     const rejected = Array.isArray(result.rejectedAddresses)
       ? result.rejectedAddresses
       : [];
@@ -2482,7 +2661,11 @@ async function handleSmtpSend(event) {
   }
   resetComposeForm();
   closeCompose();
-  toast("邮件已提交", `SMTP 已接受 ${result.accepted} 个收件地址`);
+  if (result.transport === "icloud") {
+    toast("邮件已发送", `已通过 ${result.sender} 发出`);
+  } else {
+    toast("邮件已提交", `SMTP 已接受 ${result.accepted} 个收件地址`);
+  }
 }
 
 function handleSmtpSecurityChange() {
@@ -2617,9 +2800,15 @@ function bindActions() {
   byId("smtp-config-form").addEventListener("submit", handleSmtpConfigSave);
   byId("check-smtp-button").addEventListener("click", handleSmtpCheck);
   byId("smtp-security").addEventListener("change", handleSmtpSecurityChange);
-  byId("compose-form").addEventListener("submit", handleSmtpSend);
+  byId("compose-form").addEventListener("submit", handleComposeSend);
   byId("compose-close-button").addEventListener("click", closeCompose);
   byId("compose-cancel-button").addEventListener("click", closeCompose);
+  byId("compose-transport-smtp").addEventListener("click", () => {
+    setComposeTransport("smtp");
+  });
+  byId("compose-transport-icloud").addEventListener("click", () => {
+    setComposeTransport("icloud");
+  });
   byId("compose-mode-text").addEventListener("click", () => setComposeMode("text"));
   byId("compose-mode-html").addEventListener("click", () => setComposeMode("html"));
   byId("compose-inline-image-button").addEventListener("mousedown", (event) => {
@@ -2683,8 +2872,13 @@ function bindActions() {
   byId("message-detail-copy-body").addEventListener("click", () => {
     copyText(byId("message-detail-body").textContent, "邮件正文");
   });
+  byId("message-detail-reply-button").addEventListener("click", () => {
+    if (state.currentMessageDetail) {
+      openReplyCompose(state.currentMessageDetail);
+    }
+  });
   document.querySelectorAll("[data-open-compose]").forEach((button) => {
-    button.addEventListener("click", openCompose);
+    button.addEventListener("click", () => openCompose());
   });
   setComposeMode("text", { sync: false });
   renderComposeAttachments();

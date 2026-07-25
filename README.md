@@ -23,6 +23,7 @@ IC-VeilMail turns the original Hide My Email command-line workflow into a comple
 - Track aliases as available, used, or trashed; permanently delete eligible cloud aliases after confirmation.
 - Receive mail through IMAP, keep the inbox current with IMAP IDLE, and extract verification codes locally.
 - Search, inspect, select, move, and permanently delete mailbox messages.
+- Send new mail or reply from the matching Hide My Email address by reusing the saved iCloud web session.
 - Send plain-text or rich HTML mail with CC, BCC, attachments, and CID-backed inline images through a separately configured SMTP account.
 - Export address and message data as CSV.
 - Support global iCloud and iCloud China regions.
@@ -61,6 +62,8 @@ uv sync --python 3.12 --extra capture
 
 Cookie capture uses a dedicated browser profile. It does not read your everyday browser profile.
 
+The saved Cookie is reused automatically. You do not need to sign in for every send; browser capture is only needed again after Apple expires or revokes the web session, or requests additional verification.
+
 ## Inbox And Sending
 
 Configure IMAP in **Settings** to receive forwarded mail. For iCloud Mail, use:
@@ -71,7 +74,12 @@ Configure IMAP in **Settings** to receive forwarded mail. For iCloud Mail, use:
 - Account: your full iCloud Mail address
 - Password: an Apple app-specific password
 
-Configure SMTP separately for outbound mail:
+The compose window provides two outbound modes:
+
+- **Hide My Email** uses the saved iCloud Cookie, accepts exactly one recipient, and asks iCloud to create or reuse the recipient-specific hidden sender. Replies use the Apple relay route stored with the received message and are checked against the original hidden address on the server.
+- **SMTP** uses a separately configured mail account and supports CC, BCC, attachments, and inline images.
+
+Configure SMTP when you need the second mode:
 
 - SMTP host: `smtp.mail.me.com`
 - Port: `587`
@@ -79,13 +87,15 @@ Configure SMTP separately for outbound mail:
 - Account: your full iCloud Mail address
 - Password: an Apple app-specific password
 
-Hide My Email aliases are forwarding addresses, not SMTP login accounts. Outbound mail is sent from the real account configured in SMTP settings.
+Hide My Email aliases are still not SMTP login accounts. IC-VeilMail's Hide My Email mode uses the authenticated iCloud web-mail session, while SMTP mode sends from the real account configured in SMTP settings.
 
 Other providers, including QQ Mail, can be used when they offer SMTP with STARTTLS or implicit TLS. Use that provider's SMTP host, port, full account name, and app password or authorization code; its own sending limits still apply.
 
 The rich-text editor supports formatted text plus inline GIF, JPEG, PNG, or WebP images selected from the toolbar, pasted from the clipboard, or dropped into the message body. Inline images use CID MIME parts for broad mail-client compatibility rather than Data URLs.
 
 IC-VeilMail accepts up to 10 combined attachments and inline images with a 14 MiB per-file and combined raw size limit. This leaves room for MIME encoding under iCloud Mail's 20 MB message limit; Mail Drop is not available through ordinary SMTP.
+
+Attachments and inline images are currently limited to SMTP mode. Hide My Email mode rejects them explicitly instead of silently dropping files.
 
 ## Local Data
 
@@ -116,6 +126,7 @@ The test command above uses PowerShell syntax for `PYTHONPATH`.
 - Keep the console bound to `127.0.0.1`; it has no public-facing authentication layer.
 - Never commit Cookie files, mailbox credentials, databases, exports, or browser profiles.
 - iCloud web endpoints can change independently of this project.
+- Hide My Email sending depends on private iCloud web-mail endpoints and may require updates when Apple changes them.
 - Revoke provider credentials immediately if they are exposed.
 
 ## Credits And License

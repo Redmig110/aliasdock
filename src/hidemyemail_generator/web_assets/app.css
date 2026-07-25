@@ -1831,6 +1831,17 @@ code.cell-primary {
   min-width: 0;
 }
 
+.message-detail-header-actions {
+  display: flex;
+  flex: 0 0 auto;
+  align-items: center;
+  gap: 8px;
+}
+
+.message-detail-header-actions .button {
+  min-height: 44px;
+}
+
 .message-detail-header h2 {
   margin: 0;
   overflow: hidden;
@@ -1978,14 +1989,26 @@ code.cell-primary {
 
 .compose-sender {
   display: flex;
-  min-height: 48px;
+  min-height: 58px;
   align-items: center;
   justify-content: space-between;
   gap: 16px;
-  padding: 0 20px;
+  padding: 7px 20px;
   border-bottom: 1px solid var(--border);
   background: var(--surface-subtle);
   font-size: 12px;
+}
+
+.compose-transport-toggle {
+  flex: 0 0 auto;
+}
+
+.compose-sender-identity {
+  display: grid;
+  min-width: 0;
+  justify-items: end;
+  gap: 3px;
+  text-align: right;
 }
 
 .compose-sender span {
@@ -1994,10 +2017,15 @@ code.cell-primary {
 }
 
 .compose-sender strong {
+  max-width: min(420px, 52vw);
   overflow: hidden;
   color: var(--text-soft);
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.reply-message-button {
+  color: var(--primary);
 }
 
 .compose-fields {
@@ -2910,6 +2938,25 @@ code.cell-primary {
   .compose-actions {
     padding-right: 15px;
     padding-left: 15px;
+  }
+
+  .compose-sender {
+    align-items: stretch;
+    flex-direction: column;
+    padding: 12px 15px;
+  }
+
+  .compose-transport-toggle {
+    width: 100%;
+  }
+
+  .compose-sender-identity {
+    justify-items: start;
+    text-align: left;
+  }
+
+  .compose-sender strong {
+    max-width: 100%;
   }
 
   .compose-copy-fields {

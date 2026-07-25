@@ -46,6 +46,7 @@ ALNUM_CODE_RE = re.compile(
     r"\b(?=[A-Z0-9]{6,10}\b)(?=[A-Z0-9]*[A-Z])(?=[A-Z0-9]*\d)[A-Z0-9]{6,10}\b"
 )
 TAG_RE = re.compile(r"<[^>]+>")
+MESSAGE_ID_RE = re.compile(r"<[^<>\r\n]+>")
 
 
 class InboxSyncCancelledError(RuntimeError):
@@ -181,9 +182,12 @@ def init_db(conn: sqlite3.Connection) -> None:
             uid TEXT NOT NULL,
             uid_validity TEXT,
             sender TEXT,
+            reply_to TEXT,
             recipients TEXT,
             hme_address TEXT,
             subject TEXT,
+            message_id_header TEXT,
+            references_header TEXT,
             code TEXT,
             body_preview TEXT,
             body_text TEXT,
@@ -200,6 +204,12 @@ def init_db(conn: sqlite3.Connection) -> None:
         conn.execute("ALTER TABLE messages ADD COLUMN uid_validity TEXT")
     if "body_text" not in message_columns:
         conn.execute("ALTER TABLE messages ADD COLUMN body_text TEXT")
+    if "reply_to" not in message_columns:
+        conn.execute("ALTER TABLE messages ADD COLUMN reply_to TEXT")
+    if "message_id_header" not in message_columns:
+        conn.execute("ALTER TABLE messages ADD COLUMN message_id_header TEXT")
+    if "references_header" not in message_columns:
+        conn.execute("ALTER TABLE messages ADD COLUMN references_header TEXT")
     conn.execute(
         """
         CREATE TABLE IF NOT EXISTS message_operations (
@@ -485,6 +495,19 @@ def header_addresses(message: EmailMessage, names: Iterable[str]) -> list[str]:
     return [addr.lower() for _, addr in parsed if addr]
 
 
+def header_message_ids(message: EmailMessage, names: Iterable[str]) -> list[str]:
+    values: list[str] = []
+    seen: set[str] = set()
+    for name in names:
+        for raw_value in message.get_all(name, []):
+            for message_id in MESSAGE_ID_RE.findall(str(raw_value)):
+                key = message_id.casefold()
+                if key not in seen:
+                    seen.add(key)
+                    values.append(message_id)
+    return values
+
+
 def find_hme_address(
     conn: sqlite3.Connection, message: EmailMessage, body: str
 ) -> tuple[str, str]:
@@ -525,6 +548,9 @@ def message_to_record(
     message = BytesParser(policy=policy.default).parsebytes(raw_message)
     subject = str(message.get("Subject", ""))
     sender = ", ".join(header_addresses(message, ["From"]))
+    reply_to = ", ".join(header_addresses(message, ["Reply-To"]))
+    message_ids = header_message_ids(message, ["Message-ID"])
+    references = header_message_ids(message, ["References"])
     body = get_message_body(message)
     hme_address, recipients = find_hme_address(conn, message, body)
     code = extract_verification_code(subject, body)
@@ -537,9 +563,12 @@ def message_to_record(
         "uid": uid,
         "uid_validity": uid_validity,
         "sender": sender,
+        "reply_to": reply_to,
         "recipients": recipients,
         "hme_address": hme_address,
         "subject": subject,
+        "message_id_header": message_ids[0] if message_ids else "",
+        "references_header": " ".join(references),
         "code": code,
         "body_preview": preview,
         "body_text": body,
@@ -553,12 +582,15 @@ def insert_message(conn: sqlite3.Connection, record: dict) -> bool:
         conn.execute(
             """
             INSERT INTO messages(
-                account_key, folder, uid, uid_validity, sender, recipients, hme_address,
-                subject, code, body_preview, body_text, received_at, created_at
+                account_key, folder, uid, uid_validity, sender, reply_to,
+                recipients, hme_address, subject, message_id_header,
+                references_header, code, body_preview, body_text, received_at, created_at
             )
             VALUES (
-                :account_key, :folder, :uid, :uid_validity, :sender, :recipients, :hme_address,
-                :subject, :code, :body_preview, :body_text, :received_at, :created_at
+                :account_key, :folder, :uid, :uid_validity, :sender, :reply_to,
+                :recipients, :hme_address, :subject, :message_id_header,
+                :references_header, :code, :body_preview, :body_text,
+                :received_at, :created_at
             )
             """,
             record,
@@ -723,7 +755,7 @@ def sync_inbox(
         _remove_missing_messages(conn, config, server_uids)
         existing_rows = conn.execute(
             """
-            SELECT uid, body_text
+            SELECT uid, body_text, message_id_header
             FROM messages
             WHERE account_key = ? AND folder = ?
             """,
@@ -735,13 +767,15 @@ def sync_inbox(
             for raw_uid, uid in validated_uids
             if uid not in existing_uids
         ]
-        missing_body_uids = {
-            row["uid"] for row in existing_rows if row["body_text"] is None
+        incomplete_uids = {
+            row["uid"]
+            for row in existing_rows
+            if row["body_text"] is None or row["message_id_header"] is None
         }
         body_uids = [
             (raw_uid, uid)
             for raw_uid, uid in validated_uids
-            if uid in missing_body_uids
+            if uid in incomplete_uids
         ]
         if limit > 0:
             new_uids = new_uids[-limit:]
@@ -768,10 +802,26 @@ def sync_inbox(
                 conn.execute(
                     """
                     UPDATE messages
-                    SET body_text = ?
+                    SET body_text = ?, sender = ?, reply_to = ?, recipients = ?,
+                        hme_address = ?, subject = ?, message_id_header = ?,
+                        references_header = ?, code = ?, received_at = ?
                     WHERE account_key = ? AND folder = ? AND uid = ?
                     """,
-                    (record["body_text"], config.account_key, config.folder, uid),
+                    (
+                        record["body_text"],
+                        record["sender"],
+                        record["reply_to"],
+                        record["recipients"],
+                        record["hme_address"],
+                        record["subject"],
+                        record["message_id_header"],
+                        record["references_header"],
+                        record["code"],
+                        record["received_at"],
+                        config.account_key,
+                        config.folder,
+                        uid,
+                    ),
                 )
                 conn.commit()
             elif insert_message(conn, record):
@@ -1456,7 +1506,23 @@ def get_message_detail(
     return conn.execute(
         """
         SELECT id, folder, received_at, hme_address, sender, recipients,
-            subject, code, body_preview, body_text
+            reply_to, subject, code, body_preview, body_text,
+            uid, message_id_header, references_header
+        FROM messages
+        WHERE id = ?
+        """,
+        (message_id,),
+    ).fetchone()
+
+
+def get_message_reply_context(
+    conn: sqlite3.Connection,
+    message_id: int,
+) -> sqlite3.Row | None:
+    return conn.execute(
+        """
+        SELECT id, folder, uid, sender, reply_to, hme_address, subject,
+            message_id_header, references_header
         FROM messages
         WHERE id = ?
         """,

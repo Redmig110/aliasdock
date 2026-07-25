@@ -334,6 +334,61 @@ class InboxSyncTests(unittest.TestCase):
         self.assertGreater(len(stored["body_text"]), 500)
         mailbox.uid.assert_any_call("fetch", b"22", "(BODY.PEEK[])")
 
+    def test_sync_stores_reply_routing_and_thread_headers(self):
+        config = InboxConfig(
+            host="imap.mail.me.com",
+            port=993,
+            username="person@icloud.com",
+            password="app-password",
+        )
+        message = EmailMessage()
+        message["From"] = "Service <relay@icloud.com>"
+        message["Reply-To"] = "Reply route <reply-route@icloud.com>"
+        message["To"] = "hidden@icloud.com"
+        message["Subject"] = "Threaded message"
+        message["Message-ID"] = "<current@example.com>"
+        message["References"] = "<first@example.com> <parent@example.com>"
+        message.set_content("Reply to this message.")
+
+        mailbox = Mock()
+        mailbox.select.return_value = ("OK", [b"1"])
+        mailbox.response.return_value = ("UIDVALIDITY", [b"42"])
+
+        def uid(command, *args):
+            if command == "search":
+                return "OK", [b"22"]
+            if command == "fetch":
+                return "OK", [(b"message metadata", message.as_bytes()), b")"]
+            raise AssertionError(f"Unexpected UID command: {command}")
+
+        mailbox.uid.side_effect = uid
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            db_file = str(Path(tmpdir) / "hidemyemail.db")
+            with patch(
+                "hidemyemail_generator.inbox.imaplib.IMAP4_SSL",
+                return_value=mailbox,
+            ):
+                sync_inbox(config, db_file=db_file, limit=100)
+
+            conn = connect_db(db_file)
+            try:
+                stored = conn.execute(
+                    """
+                    SELECT reply_to, message_id_header, references_header
+                    FROM messages WHERE uid = '22'
+                    """
+                ).fetchone()
+            finally:
+                conn.close()
+
+        self.assertEqual(stored["reply_to"], "reply-route@icloud.com")
+        self.assertEqual(stored["message_id_header"], "<current@example.com>")
+        self.assertEqual(
+            stored["references_header"],
+            "<first@example.com> <parent@example.com>",
+        )
+
     def test_rebuilds_legacy_message_rows_without_uidvalidity(self):
         config = InboxConfig(
             host="imap.mail.me.com",

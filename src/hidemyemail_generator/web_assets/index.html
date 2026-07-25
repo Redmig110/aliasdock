@@ -7,10 +7,10 @@
     <meta name="color-scheme" content="light dark">
     <meta name="theme-color" content="#f4f6f8">
     <title>IC-VeilMail | 本地控制台</title>
-    <link rel="icon" href="/assets/favicon.svg?v=2.0.0-26" type="image/svg+xml">
-    <link rel="stylesheet" href="/assets/app.css?v=2.0.0-26">
+    <link rel="icon" href="/assets/favicon.svg?v=2.0.0-27" type="image/svg+xml">
+    <link rel="stylesheet" href="/assets/app.css?v=2.0.0-27">
     <script src="/assets/vendor/lucide.min.js" defer></script>
-    <script src="/assets/app.js?v=2.0.0-26" defer></script>
+    <script src="/assets/app.js?v=2.0.0-27" defer></script>
   </head>
   <body>
     <a class="skip-link" href="#main-content">跳到主要内容</a>
@@ -577,9 +577,15 @@
             <span class="section-kicker">MESSAGE DETAIL</span>
             <h2 id="message-detail-title">(无主题)</h2>
           </div>
-          <button class="icon-button" id="message-detail-close-button" type="button" title="关闭邮件详情" aria-label="关闭邮件详情">
-            <i data-lucide="x" aria-hidden="true"></i>
-          </button>
+          <div class="message-detail-header-actions">
+            <button class="button button-secondary" id="message-detail-reply-button" type="button" disabled>
+              <i data-lucide="reply" aria-hidden="true"></i>
+              <span>回复</span>
+            </button>
+            <button class="icon-button" id="message-detail-close-button" type="button" title="关闭邮件详情" aria-label="关闭邮件详情">
+              <i data-lucide="x" aria-hidden="true"></i>
+            </button>
+          </div>
         </header>
         <dl class="message-detail-meta">
           <div>
@@ -623,7 +629,7 @@
       <form id="compose-form">
         <header class="compose-header">
           <div>
-            <span class="section-kicker">SMTP OUTBOX</span>
+            <span class="section-kicker" id="compose-kicker">SMTP OUTBOX</span>
             <h2 id="compose-title">写邮件</h2>
           </div>
           <button class="icon-button compose-close" id="compose-close-button" type="button" title="关闭写信窗口" aria-label="关闭写信窗口">
@@ -631,15 +637,21 @@
           </button>
         </header>
         <div class="compose-sender">
-          <span>发件账户</span>
-          <strong id="compose-sender-account">未配置</strong>
+          <div class="segmented-control compose-transport-toggle" role="group" aria-label="发件通道">
+            <button id="compose-transport-smtp" type="button" aria-pressed="true">SMTP</button>
+            <button id="compose-transport-icloud" type="button" aria-pressed="false">隐藏地址</button>
+          </div>
+          <div class="compose-sender-identity">
+            <span id="compose-sender-label">发件账户</span>
+            <strong id="compose-sender-account">未配置</strong>
+          </div>
         </div>
         <div class="compose-fields">
           <label class="field" for="smtp-to">
             <span>收件人</span>
             <input id="smtp-to" name="to" type="text" maxlength="6400" autocomplete="off" placeholder="recipient@example.com" required>
           </label>
-          <div class="compose-copy-fields">
+          <div class="compose-copy-fields" id="compose-copy-fields">
             <label class="field" for="smtp-cc">
               <span>抄送</span>
               <input id="smtp-cc" name="cc" type="text" maxlength="6400" autocomplete="off">
@@ -695,7 +707,7 @@
             <div class="compose-rich-body" id="compose-rich-body" role="textbox" aria-multiline="true" aria-labelledby="compose-body-label" contenteditable="false" data-placeholder="输入邮件正文" hidden></div>
             <p class="compose-field-error" id="compose-body-error" role="alert" hidden>请输入邮件正文</p>
           </section>
-          <section class="compose-attachments" aria-labelledby="compose-attachments-label">
+          <section class="compose-attachments" id="compose-attachments" aria-labelledby="compose-attachments-label">
             <div class="compose-attachments-heading">
               <div>
                 <span id="compose-attachments-label">附件</span>
