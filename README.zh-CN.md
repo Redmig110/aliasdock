@@ -1,4 +1,4 @@
-# AliasDock
+# IC-VeilMail
 
 <p align="center">
   <strong>本地优先的 iCloud 隐藏邮箱、收件台、验证码与发件控制台。</strong>
@@ -14,7 +14,7 @@
   <img alt="MIT 许可证" src="https://img.shields.io/badge/License-MIT-222222">
 </p>
 
-AliasDock 将原有隐藏邮箱命令行流程扩展为完整的浏览器本地控制台。界面直接由 Python 提供服务，不需要 Node.js 前端构建工具，也不需要 EXE。
+IC-VeilMail 将原有隐藏邮箱命令行流程扩展为完整的浏览器本地控制台。界面直接由 Python 提供服务，不需要 Node.js 前端构建工具，也不需要 EXE。
 
 ## 功能
 
@@ -33,20 +33,20 @@ AliasDock 将原有隐藏邮箱命令行流程扩展为完整的浏览器本地�
 需要 Python 3.12+ 和 [uv](https://docs.astral.sh/uv/)。
 
 ```bash
-git clone https://github.com/Redmig110/aliasdock.git
-cd aliasdock
+git clone https://github.com/Redmig110/ic-veilmail.git
+cd ic-veilmail
 uv sync --python 3.12
-uv run aliasdock
+uv run ic-veilmail
 ```
 
 打开 [http://127.0.0.1:8665](http://127.0.0.1:8665)。服务默认只监听本机回环地址。
 
-Windows 用户也可以双击 `start-aliasdock.bat`。
+Windows 用户也可以双击 `start-ic-veilmail.bat`。
 
 需要独立数据目录时：
 
 ```bash
-uv run aliasdock --data-dir ./data --region global
+uv run ic-veilmail --data-dir ./data --region global
 ```
 
 为兼容原项目，仍保留 `uv run hidemyemail-web` 和 `uv run hidemyemail` 命令。
@@ -83,7 +83,7 @@ SMTP 发件需单独配置：
 
 QQ 邮箱等其他服务商只要提供 STARTTLS 或隐式 TLS 的 SMTP 服务也可以使用。请填写对应服务商的 SMTP 主机、端口、完整账户名及应用密码或授权码；实际发送限制仍由服务商决定。
 
-AliasDock 最多接受 10 个附件，单文件及原始附件合计上限均为 14 MiB，为 MIME 编码后的 iCloud Mail 20 MB 邮件上限预留空间；普通 SMTP 发信无法使用 Mail Drop。
+IC-VeilMail 最多接受 10 个附件，单文件及原始附件合计上限均为 14 MiB，为 MIME 编码后的 iCloud Mail 20 MB 邮件上限预留空间；普通 SMTP 发信无法使用 Mail Drop。
 
 ## 本地数据
 
@@ -116,4 +116,4 @@ uv build
 
 ## 来源与许可证
 
-AliasDock 基于 [rtunazzz/hidemyemail-generator](https://github.com/rtunazzz/hidemyemail-generator) 开发，保留原 Git 历史与 MIT 许可证。详见 [LICENSE](./LICENSE)。
+IC-VeilMail 基于 [rtunazzz/hidemyemail-generator](https://github.com/rtunazzz/hidemyemail-generator) 开发，保留原 Git 历史与 MIT 许可证。详见 [LICENSE](./LICENSE)。

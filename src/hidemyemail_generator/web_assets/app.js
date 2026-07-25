@@ -1,7 +1,7 @@
 "use strict";
 
 const VIEW_META = {
-  dashboard: { title: "概览", eyebrow: "AliasDock" },
+  dashboard: { title: "概览", eyebrow: "IC-VeilMail" },
   addresses: { title: "地址", eyebrow: "隐藏邮箱管理" },
   inbox: { title: "收件台", eyebrow: "本地邮件与验证码" },
   settings: { title: "设置", eyebrow: "凭据与数据源" },

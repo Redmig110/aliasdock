@@ -108,7 +108,7 @@ def show_cookie_help() -> None:
 def main_menu() -> None:
     while True:
         clear()
-        print("AliasDock / iCloud 隐藏邮箱工具")
+        print("IC-VeilMail / iCloud 隐藏邮箱工具")
         print()
         print("1. Generate emails / 生成隐藏邮箱")
         print("2. List active emails / 查看使用中地址")

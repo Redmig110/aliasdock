@@ -16,7 +16,7 @@ if errorlevel 1 (
 )
 
 if not exist ".venv\" (
-  echo [INFO] Creating the AliasDock environment...
+  echo [INFO] Creating the IC-VeilMail environment...
   uv sync --python 3.12
   if errorlevel 1 (
     echo [ERROR] Dependency installation failed.
@@ -25,5 +25,5 @@ if not exist ".venv\" (
   )
 )
 
-uv run aliasdock
+uv run ic-veilmail
 endlocal

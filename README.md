@@ -1,4 +1,4 @@
-# AliasDock
+# IC-VeilMail
 
 <p align="center">
   <strong>A local-first console for iCloud Hide My Email aliases, inbox messages, verification codes, and outbound mail.</strong>
@@ -14,7 +14,7 @@
   <img alt="License MIT" src="https://img.shields.io/badge/License-MIT-222222">
 </p>
 
-AliasDock turns the original Hide My Email command-line workflow into a complete browser-based local console. The UI is served directly by Python, so it needs no Node.js frontend build and no EXE.
+IC-VeilMail turns the original Hide My Email command-line workflow into a complete browser-based local console. The UI is served directly by Python, so it needs no Node.js frontend build and no EXE.
 
 ## Features
 
@@ -33,27 +33,27 @@ AliasDock turns the original Hide My Email command-line workflow into a complete
 Requirements: Python 3.12+ and [uv](https://docs.astral.sh/uv/).
 
 ```bash
-git clone https://github.com/Redmig110/aliasdock.git
-cd aliasdock
+git clone https://github.com/Redmig110/ic-veilmail.git
+cd ic-veilmail
 uv sync --python 3.12
-uv run aliasdock
+uv run ic-veilmail
 ```
 
 Open [http://127.0.0.1:8665](http://127.0.0.1:8665). The server binds to the loopback interface by default.
 
-Windows users can also double-click `start-aliasdock.bat`.
+Windows users can also double-click `start-ic-veilmail.bat`.
 
 Use a separate data directory when preferred:
 
 ```bash
-uv run aliasdock --data-dir ./data --region global
+uv run ic-veilmail --data-dir ./data --region global
 ```
 
 The legacy `uv run hidemyemail-web` and `uv run hidemyemail` commands remain available for compatibility.
 
 ## iCloud Access
 
-AliasDock needs an authenticated iCloud web Cookie to generate, sync, or modify aliases. Paste a Cookie or cURL request in **Settings**, or install the optional browser capture dependency:
+IC-VeilMail needs an authenticated iCloud web Cookie to generate, sync, or modify aliases. Paste a Cookie or cURL request in **Settings**, or install the optional browser capture dependency:
 
 ```bash
 uv sync --python 3.12 --extra capture
@@ -83,7 +83,7 @@ Hide My Email aliases are forwarding addresses, not SMTP login accounts. Outboun
 
 Other providers, including QQ Mail, can be used when they offer SMTP with STARTTLS or implicit TLS. Use that provider's SMTP host, port, full account name, and app password or authorization code; its own sending limits still apply.
 
-AliasDock accepts up to 10 attachments with a 14 MiB per-file and combined raw size limit. This leaves room for MIME encoding under iCloud Mail's 20 MB message limit; Mail Drop is not available through ordinary SMTP.
+IC-VeilMail accepts up to 10 attachments with a 14 MiB per-file and combined raw size limit. This leaves room for MIME encoding under iCloud Mail's 20 MB message limit; Mail Drop is not available through ordinary SMTP.
 
 ## Local Data
 
@@ -118,4 +118,4 @@ The test command above uses PowerShell syntax for `PYTHONPATH`.
 
 ## Credits And License
 
-AliasDock is derived from [rtunazzz/hidemyemail-generator](https://github.com/rtunazzz/hidemyemail-generator) and preserves its Git history and MIT license. See [LICENSE](./LICENSE).
+IC-VeilMail is derived from [rtunazzz/hidemyemail-generator](https://github.com/rtunazzz/hidemyemail-generator) and preserves its Git history and MIT license. See [LICENSE](./LICENSE).

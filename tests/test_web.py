@@ -110,8 +110,11 @@ class WebApplicationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(response.headers["X-Content-Type-Options"], "nosniff")
         self.assertIn("default-src 'self'", response.headers["Content-Security-Policy"])
         page = await response.text()
-        self.assertIn("<title>AliasDock | 本地控制台</title>", page)
-        self.assertIn("<strong>AliasDock</strong>", page)
+        self.assertIn("<title>IC-VeilMail | 本地控制台</title>", page)
+        self.assertIn("<strong>IC-VeilMail</strong>", page)
+        self.assertIn('data-lucide="cloud"', page)
+        self.assertNotIn('data-lucide="shield-check"', page)
+        self.assertIn('/assets/favicon.svg?v=2.0.0-25', page)
         self.assertIn('id="smtp-config-form"', page)
         self.assertIn('id="compose-dialog"', page)
         self.assertIn('id="compose-rich-body"', page)
@@ -120,8 +123,8 @@ class WebApplicationTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn('id="imap-trash-folder"', page)
         self.assertIn('id="message-resolution-dialog"', page)
         self.assertIn('id="message-detail-dialog"', page)
-        self.assertIn('/assets/app.css?v=2.0.0-24', page)
-        self.assertIn('/assets/app.js?v=2.0.0-24', page)
+        self.assertIn('/assets/app.css?v=2.0.0-25', page)
+        self.assertIn('/assets/app.js?v=2.0.0-25', page)
         self.assertIn('id="message-search"', page)
         self.assertIn('aria-label="搜索邮件"', page)
         self.assertIn('id="select-all-messages"', page)
@@ -144,6 +147,15 @@ class WebApplicationTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn('data-view="addresses" aria-label="地址" title="地址"', page)
         self.assertIn('data-view="inbox" aria-label="收件台" title="收件台"', page)
         self.assertIn('data-view="settings" aria-label="设置" title="设置"', page)
+
+    async def test_serves_generic_cloud_favicon(self):
+        response = await self.client.get("/assets/favicon.svg")
+
+        self.assertEqual(response.status, 200)
+        self.assertIn("image/svg+xml", response.headers["Content-Type"])
+        icon = await response.text()
+        self.assertIn("lucide-cloud", icon)
+        self.assertNotIn("lucide-shield-check", icon)
 
     async def test_ui_styles_preserve_responsive_quality_contracts(self):
         response = await self.client.get("/assets/app.css")

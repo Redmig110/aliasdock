@@ -1616,7 +1616,7 @@ def main(host: str, port: int, data_dir: Path, region: str, open_browser: bool):
     config = WebConfig.from_data_dir(data_dir, region)
     url_host = f"[{host}]" if ":" in host and not host.startswith("[") else host
     url = f"http://{url_host}:{port}"
-    click.echo(f"AliasDock: {url}")
+    click.echo(f"IC-VeilMail: {url}")
     click.echo(f"Local data: {config.data_dir}")
     if open_browser:
         threading.Timer(0.8, webbrowser.open, args=(url,)).start()
