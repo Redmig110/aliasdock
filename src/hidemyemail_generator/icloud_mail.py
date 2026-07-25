@@ -40,6 +40,8 @@ class ICloudMailServices:
 @dataclass(frozen=True)
 class HiddenMailSender:
     address: str
+    forward_to_address: str
+    recipient_address: str
     reply_to_address: str
     active: bool
     reused_existing: bool
@@ -256,11 +258,27 @@ class ICloudMailClient:
                     ) from exc
         raise ICloudMailError("Could not reach iCloud Mail", "icloud_mail_unavailable")
 
-    def _hidden_sender_from_payload(self, payload: dict[str, Any]) -> HiddenMailSender:
+    def _hidden_sender_from_payload(
+        self,
+        payload: dict[str, Any],
+        expected_recipient: str = "",
+    ) -> HiddenMailSender:
         address = str(payload.get("hme") or "").strip()
-        if "@" not in address:
+        forward_to_address = str(payload.get("forwardToEmail") or "").strip()
+        provider_recipient = str(payload.get("recipientMailId") or "").strip()
+        recipient_address = provider_recipient or expected_recipient.strip()
+        reply_to_address = str(payload.get("replyToAddress") or "").strip()
+        if any(
+            "@" not in value
+            for value in (
+                address,
+                forward_to_address,
+                recipient_address,
+                reply_to_address,
+            )
+        ):
             raise ICloudMailError(
-                "iCloud did not return a hidden sender address",
+                "iCloud did not return complete hidden-address routing",
                 "icloud_hme_invalid",
             )
         if payload.get("isActive") is False:
@@ -268,9 +286,20 @@ class ICloudMailClient:
                 "The matched Hide My Email address is inactive",
                 "icloud_hme_inactive",
             )
+        if (
+            expected_recipient
+            and provider_recipient
+            and (provider_recipient.casefold() != expected_recipient.casefold())
+        ):
+            raise ICloudMailError(
+                "iCloud returned hidden-address routing for a different recipient",
+                "icloud_hme_route_mismatch",
+            )
         return HiddenMailSender(
             address=address,
-            reply_to_address=str(payload.get("replyToAddress") or "").strip(),
+            forward_to_address=forward_to_address,
+            recipient_address=recipient_address,
+            reply_to_address=reply_to_address,
             active=True,
             reused_existing=bool(payload.get("createTimestamp")),
         )
@@ -296,7 +325,7 @@ class ICloudMailClient:
                 "iCloud did not return hidden-address routing",
                 "icloud_hme_invalid",
             )
-        return self._hidden_sender_from_payload(payload)
+        return self._hidden_sender_from_payload(payload, recipient)
 
     async def send_hidden_message(
         self,
@@ -322,8 +351,9 @@ class ICloudMailClient:
             "date": format_datetime(datetime.now(timezone.utc)).replace(
                 "+0000", "-0000"
             ),
-            "from": sender.address,
-            "to": recipient,
+            "from": sender.forward_to_address,
+            "to": sender.reply_to_address,
+            "recents": recipient,
             "subject": subject,
             "textBody": text_body,
             "body": html_body or _plain_text_html(text_body),

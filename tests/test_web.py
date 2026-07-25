@@ -417,12 +417,12 @@ class WebApplicationTests(unittest.IsolatedAsyncioTestCase):
             cursor = conn.execute(
                 """
                 INSERT INTO messages(
-                    account_key, folder, uid, uid_validity, sender, recipients,
-                    hme_address, subject, code, body_preview, body_text,
+                    account_key, folder, uid, uid_validity, sender, reply_to,
+                    recipients, hme_address, subject, code, body_preview, body_text,
                     received_at, created_at
                 )
                 VALUES ('account-one', 'INBOX', 'detail-1', '42',
-                        'sender@example.com', 'person@example.com',
+                        'sender@example.com', 'relay@icloud.com', 'person@example.com',
                         'alias@icloud.com', 'Complete message', '824913',
                         'First line Second line', ?, ?, ?)
                 """,
@@ -470,6 +470,7 @@ class WebApplicationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(detail["data"]["body"], full_body)
         self.assertTrue(detail["data"]["body_complete"])
         self.assertEqual(detail["data"]["recipients"], "person@example.com")
+        self.assertEqual(detail["data"]["reply_recipient"], "sender@example.com")
 
         response = await self.client.get(f"/api/messages/{legacy_message_id}")
         legacy_detail = await response.json()
@@ -545,7 +546,8 @@ class WebApplicationTests(unittest.IsolatedAsyncioTestCase):
                     references_header, body_preview, body_text, created_at
                 )
                 VALUES ('account-one', 'INBOX', '27', '42',
-                        'relay@icloud.com', '', 'hidden@icloud.com',
+                        'original-sender@example.com', 'relay@icloud.com',
+                        'hidden@icloud.com',
                         'hidden@icloud.com', 'Original subject',
                         '<current@example.com>', '<first@example.com>',
                         'Original body', 'Original body', ?)
@@ -567,7 +569,7 @@ class WebApplicationTests(unittest.IsolatedAsyncioTestCase):
                 new=AsyncMock(
                     return_value=ICloudMailDelivery(
                         sender="hidden@icloud.com",
-                        recipient="relay@icloud.com",
+                        recipient="original-sender@example.com",
                         message_id="sent-guid",
                         reused_existing=True,
                     )
@@ -586,7 +588,7 @@ class WebApplicationTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(response.status, 200)
         call = sender.await_args.kwargs
-        self.assertEqual(call["recipient"], "relay@icloud.com")
+        self.assertEqual(call["recipient"], "original-sender@example.com")
         self.assertEqual(call["reply"].expected_sender, "hidden@icloud.com")
         self.assertEqual(call["reply"].message_guid, "message:INBOX/27")
         self.assertEqual(call["reply"].message_id, "<current@example.com>")

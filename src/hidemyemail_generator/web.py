@@ -785,7 +785,7 @@ def _read_message_detail(config: WebConfig, message_id: int) -> dict | None:
         item["body"] = body_text if body_text is not None else body_preview
         item["body_complete"] = body_text is not None
         reply_candidates = getaddresses(
-            [str(item.pop("reply_to") or ""), str(item.get("sender") or "")]
+            [str(item.get("sender") or ""), str(item.pop("reply_to") or "")]
         )
         reply_recipient = next(
             (
@@ -1694,7 +1694,7 @@ async def handle_icloud_mail_send(request: web.Request) -> web.Response:
         if context is None:
             raise ApiError(404, "Message was not found", "message_not_found")
         recipient = _single_stored_address(
-            context.get("reply_to") or context.get("sender"),
+            context.get("sender") or context.get("reply_to"),
             label="Reply recipient",
         )
         hidden_sender = _single_stored_address(
@@ -1748,7 +1748,11 @@ async def handle_icloud_mail_send(request: web.Request) -> web.Response:
     except ICloudMailError as exc:
         if exc.code == "icloud_session_invalid":
             status = 401
-        elif exc.code in {"icloud_reply_route_mismatch", "icloud_hme_inactive"}:
+        elif exc.code in {
+            "icloud_reply_route_mismatch",
+            "icloud_hme_route_mismatch",
+            "icloud_hme_inactive",
+        }:
             status = 409
         else:
             status = 502

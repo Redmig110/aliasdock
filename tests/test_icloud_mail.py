@@ -69,6 +69,8 @@ class ICloudMailClientTests(unittest.IsolatedAsyncioTestCase):
                 "result": {
                     "hme": {
                         "hme": "hidden@icloud.com",
+                        "forwardToEmail": "owner@icloud.com",
+                        "recipientMailId": "recipient@example.com",
                         "replyToAddress": "relay@icloud.com",
                         "createTimestamp": 42,
                         "isActive": True,
@@ -80,6 +82,8 @@ class ICloudMailClientTests(unittest.IsolatedAsyncioTestCase):
         sender = await self.client.resolve_hidden_sender("recipient@example.com")
 
         self.assertEqual(sender.address, "hidden@icloud.com")
+        self.assertEqual(sender.forward_to_address, "owner@icloud.com")
+        self.assertEqual(sender.recipient_address, "recipient@example.com")
         self.assertEqual(sender.reply_to_address, "relay@icloud.com")
         self.assertTrue(sender.reused_existing)
         self.client._request_json.assert_awaited_once_with(
@@ -93,6 +97,8 @@ class ICloudMailClientTests(unittest.IsolatedAsyncioTestCase):
             return_value=self.client._hidden_sender_from_payload(
                 {
                     "hme": "hidden@icloud.com",
+                    "forwardToEmail": "owner@icloud.com",
+                    "recipientMailId": "recipient@example.com",
                     "replyToAddress": "relay@icloud.com",
                     "createTimestamp": 42,
                     "isActive": True,
@@ -118,18 +124,62 @@ class ICloudMailClientTests(unittest.IsolatedAsyncioTestCase):
         )
         rpc = request.kwargs["json"]
         self.assertEqual(rpc["method"], "send")
-        self.assertEqual(rpc["params"]["from"], "hidden@icloud.com")
-        self.assertEqual(rpc["params"]["to"], "recipient@example.com")
+        self.assertEqual(rpc["params"]["from"], "owner@icloud.com")
+        self.assertEqual(rpc["params"]["to"], "relay@icloud.com")
+        self.assertEqual(rpc["params"]["recents"], "recipient@example.com")
         self.assertEqual(rpc["params"]["textBody"], "Plain body")
         self.assertEqual(rpc["params"]["body"], "<p>Plain <strong>body</strong></p>")
         self.assertTrue(rpc["params"]["isHME"])
         self.assertEqual(rpc["params"]["attachments"], [])
+
+    async def test_rejects_hidden_route_for_a_different_recipient(self):
+        self.client._request_json = AsyncMock(
+            return_value={
+                "success": True,
+                "result": {
+                    "hme": {
+                        "hme": "hidden@icloud.com",
+                        "forwardToEmail": "owner@icloud.com",
+                        "recipientMailId": "different@example.com",
+                        "replyToAddress": "relay@icloud.com",
+                        "createTimestamp": 42,
+                        "isActive": True,
+                    }
+                },
+            }
+        )
+
+        with self.assertRaisesRegex(ICloudMailError, "different recipient"):
+            await self.client.resolve_hidden_sender("recipient@example.com")
+
+    async def test_uses_requested_recipient_when_provider_omits_recipient_mail_id(self):
+        self.client._request_json = AsyncMock(
+            return_value={
+                "success": True,
+                "result": {
+                    "hme": {
+                        "hme": "hidden@icloud.com",
+                        "forwardToEmail": "owner@icloud.com",
+                        "recipientMailId": "",
+                        "replyToAddress": "relay@icloud.com",
+                        "createTimestamp": 42,
+                        "isActive": True,
+                    }
+                },
+            }
+        )
+
+        route = await self.client.resolve_hidden_sender("recipient@example.com")
+
+        self.assertEqual(route.recipient_address, "recipient@example.com")
 
     async def test_sends_reply_with_provider_thread_headers(self):
         self.client.resolve_hidden_sender = AsyncMock(
             return_value=self.client._hidden_sender_from_payload(
                 {
                     "hme": "hidden@icloud.com",
+                    "forwardToEmail": "owner@icloud.com",
+                    "recipientMailId": "sender@example.com",
                     "replyToAddress": "relay@icloud.com",
                     "createTimestamp": 42,
                     "isActive": True,
@@ -141,7 +191,7 @@ class ICloudMailClientTests(unittest.IsolatedAsyncioTestCase):
         )
 
         await self.client.send_hidden_message(
-            recipient="relay@icloud.com",
+            recipient="sender@example.com",
             subject="Re: Hello",
             text_body="Reply body",
             reply=ICloudReplyContext(
@@ -153,6 +203,9 @@ class ICloudMailClientTests(unittest.IsolatedAsyncioTestCase):
         )
 
         params = self.client._request_json.await_args.kwargs["json"]["params"]
+        self.assertEqual(params["from"], "owner@icloud.com")
+        self.assertEqual(params["to"], "relay@icloud.com")
+        self.assertEqual(params["recents"], "sender@example.com")
         self.assertEqual(params["mode"], "reply")
         self.assertEqual(params["msgGuid"], "message:INBOX/27")
         self.assertEqual(params["headerInReplyTo"], ["<current@example.com>"])
@@ -166,6 +219,8 @@ class ICloudMailClientTests(unittest.IsolatedAsyncioTestCase):
             return_value=self.client._hidden_sender_from_payload(
                 {
                     "hme": "different@icloud.com",
+                    "forwardToEmail": "owner@icloud.com",
+                    "recipientMailId": "sender@example.com",
                     "replyToAddress": "relay@icloud.com",
                     "createTimestamp": 42,
                     "isActive": True,
@@ -176,7 +231,7 @@ class ICloudMailClientTests(unittest.IsolatedAsyncioTestCase):
 
         with self.assertRaisesRegex(ICloudMailError, "does not match"):
             await self.client.send_hidden_message(
-                recipient="relay@icloud.com",
+                recipient="sender@example.com",
                 subject="Re: Hello",
                 text_body="Reply body",
                 reply=ICloudReplyContext(
