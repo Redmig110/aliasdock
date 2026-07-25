@@ -177,6 +177,96 @@ class InboxPushServiceTests(unittest.TestCase):
         self.assertEqual([row["id"] for row in inserted], [1, 2, 3])
         self.assertEqual(events[-1]["inserted"], 3)
 
+    def test_configured_mailbox_sync_uses_one_config_and_one_update_event(self):
+        events = []
+        config_loads = []
+        sync_calls = []
+
+        def load_latest(path):
+            config_loads.append(path)
+            return self.config
+
+        def sync_runner(config, **kwargs):
+            sync_calls.append((config.folder, kwargs))
+            return [{"folder": config.folder}]
+
+        service = InboxPushService(
+            "inbox.json",
+            "mail.db",
+            events.append,
+            config_loader=load_latest,
+            sync_runner=sync_runner,
+        )
+
+        result = service.sync_mailboxes_configured(100, reason="manual")
+
+        self.assertEqual(config_loads, ["inbox.json"])
+        self.assertEqual(
+            [folder for folder, _kwargs in sync_calls],
+            ["INBOX", "Sent Messages"],
+        )
+        self.assertTrue(all(call["cancel_check"] for _folder, call in sync_calls))
+        self.assertTrue(
+            all(call["mailbox_observer"] for _folder, call in sync_calls)
+        )
+        self.assertEqual(len(result.inbox), 1)
+        self.assertEqual(len(result.sent), 1)
+        self.assertIsNone(result.sent_error)
+        self.assertEqual(
+            [event["type"] for event in events],
+            ["inbox_updated"],
+        )
+        self.assertEqual(events[0]["inserted"], 2)
+        self.assertEqual(events[0]["inboxInserted"], 1)
+        self.assertEqual(events[0]["sentInserted"], 1)
+
+    def test_configured_mailbox_sync_treats_sent_failure_as_partial_success(self):
+        events = []
+
+        def sync_runner(config, **_kwargs):
+            if config.folder == "Sent Messages":
+                raise RuntimeError("Sent folder is unavailable")
+            return [{"folder": config.folder}]
+
+        service = InboxPushService(
+            "inbox.json",
+            "mail.db",
+            events.append,
+            config_loader=lambda _path: self.config,
+            sync_runner=sync_runner,
+        )
+
+        result = service.sync_mailboxes_configured(100, reason="manual")
+
+        self.assertEqual(len(result.inbox), 1)
+        self.assertEqual(result.sent, [])
+        self.assertEqual(result.sent_error, "Sent folder is unavailable")
+        self.assertEqual(events[0]["inserted"], 1)
+        self.assertEqual(events[0]["sentError"], "Sent folder is unavailable")
+
+    def test_configured_mailbox_sync_skips_disabled_sent_folder(self):
+        config = InboxConfig(
+            host="imap.example.com",
+            port=993,
+            username="person@example.com",
+            password="app-password",
+            sent_folder="",
+        )
+        folders = []
+        service = InboxPushService(
+            "inbox.json",
+            "mail.db",
+            lambda _event: None,
+            config_loader=lambda _path: config,
+            sync_runner=lambda current, **_kwargs: folders.append(current.folder) or [],
+        )
+
+        result = service.sync_mailboxes_configured(100, reason="manual")
+
+        self.assertEqual(folders, ["INBOX"])
+        self.assertEqual(result.sent, [])
+        self.assertIsNone(result.sent_error)
+
     def test_password_is_redacted_from_status_errors(self):
         service = InboxPushService("inbox.json", "mail.db", lambda _event: None)
 

@@ -73,10 +73,13 @@ const state = {
   addressLabelEmail: null,
   addressLabelSaving: false,
   messageFilter: "all",
+  mailbox: "inbox",
   messageSearch: "",
   messageSearchTimer: null,
   messageLoadRequestId: 0,
   recentMessageLoadRequestId: 0,
+  statusLoadRequestId: 0,
+  addressLoadRequestId: 0,
   messageLoading: false,
   messageLoadError: false,
   messageDetailRequestId: 0,
@@ -92,7 +95,12 @@ const state = {
   inboxPushRefreshTimer: null,
   pendingInboxPushEvent: null,
   status: null,
-  inboxConfig: { configured: false, trashFolder: "Deleted Messages" },
+  inboxConfig: {
+    configured: false,
+    folder: "INBOX",
+    sentFolder: "",
+    trashFolder: "Deleted Messages",
+  },
   smtpConfig: { configured: false },
   smtpSending: false,
   smtpSendRequestId: 0,
@@ -107,6 +115,18 @@ const state = {
 
 function byId(id) {
   return document.getElementById(id);
+}
+
+function sentMailboxConfigured() {
+  return Boolean(String(state.inboxConfig.sentFolder || "").trim());
+}
+
+function messageIsSent(row) {
+  const sentFolder = String(state.inboxConfig.sentFolder || "").trim();
+  return Boolean(
+    sentFolder
+      && String(row?.folder || "").toLocaleLowerCase() === sentFolder.toLocaleLowerCase(),
+  );
 }
 
 function makeIcon(name) {
@@ -226,9 +246,12 @@ function setBusy(button, busy) {
 function toast(title, message, type = "success") {
   const region = byId("toast-region");
   const item = document.createElement("div");
-  item.className = `toast${type === "error" ? " is-error" : ""}`;
+  const stateClass = type === "error"
+    ? " is-error"
+    : type === "warning" ? " is-warning" : "";
+  item.className = `toast${stateClass}`;
   item.setAttribute("role", type === "error" ? "alert" : "status");
-  item.appendChild(makeIcon(type === "error" ? "circle-alert" : "circle-check"));
+  item.appendChild(makeIcon(type === "success" ? "circle-check" : "circle-alert"));
 
   const copy = document.createElement("div");
   copy.appendChild(createTextElement("strong", "", title));
@@ -351,7 +374,11 @@ function initialTheme() {
 }
 
 async function loadStatus() {
+  const requestId = ++state.statusLoadRequestId;
   const data = await api("/api/status");
+  if (requestId !== state.statusLoadRequestId) {
+    return state.status;
+  }
   state.status = data;
   renderStatus();
   return data;
@@ -403,7 +430,7 @@ function renderInboxPushStatus(push = {}) {
   const labels = {
     starting: "启动监听",
     connecting: "连接中",
-    connected: "实时收信",
+    connected: state.mailbox === "sent" ? "收件箱实时" : "实时收信",
     reconnecting: "等待重连",
     unsupported: "不支持推送",
     unconfigured: "等待配置",
@@ -426,7 +453,11 @@ function renderInboxPushStatus(push = {}) {
 }
 
 async function loadAddresses() {
+  const requestId = ++state.addressLoadRequestId;
   const data = await api("/api/addresses?limit=500");
+  if (requestId !== state.addressLoadRequestId) {
+    return state.addresses;
+  }
   state.addresses = data.items || [];
   renderAddresses();
   renderRecentAddresses();
@@ -728,6 +759,7 @@ async function loadMessages({
   const previousBlockedMessageIds = state.blockedMessageIds;
   const previousSelectedMessageIds = new Set(state.selectedMessageIds);
   const params = new URLSearchParams({ limit: "500" });
+  params.set("box", state.mailbox);
   if (state.messageSearch) {
     params.set("q", state.messageSearch);
   }
@@ -793,7 +825,7 @@ async function loadMessages({
 
 async function loadRecentMessages() {
   const requestId = ++state.recentMessageLoadRequestId;
-  const data = await api("/api/messages?limit=4&codes=true");
+  const data = await api("/api/messages?limit=4&codes=true&box=inbox");
   if (requestId !== state.recentMessageLoadRequestId) {
     return state.recentMessages;
   }
@@ -897,7 +929,16 @@ function updateMessageSelectionUi() {
   byId("message-search").disabled = mutationBusy;
   byId("sync-inbox-button").disabled = rowBusy;
   document.querySelectorAll("[data-message-filter]").forEach((button) => {
-    button.disabled = mutationBusy;
+    button.disabled = mutationBusy
+      || (state.mailbox === "sent" && button.dataset.messageFilter === "codes");
+  });
+  document.querySelectorAll("[data-mailbox]").forEach((button) => {
+    const sentUnavailable = button.dataset.mailbox === "sent"
+      && !sentMailboxConfigured();
+    button.disabled = mutationBusy || sentUnavailable;
+    button.title = sentUnavailable
+      ? "在设置中填写已发送文件夹后启用"
+      : "";
   });
   document.querySelectorAll(".message-row-checkbox").forEach((checkbox) => {
     const messageId = Number(checkbox.dataset.messageId);
@@ -1250,7 +1291,7 @@ function makeMessageActions(row) {
     return actions;
   }
 
-  if (row.hme_address && row.sender) {
+  if (state.mailbox === "inbox" && row.hme_address && row.sender) {
     const replyButton = makeMessageActionButton(
       "reply",
       "回复",
@@ -1302,10 +1343,17 @@ function closeMessageDetail() {
 }
 
 function populateMessageDetail(row, { loading = false } = {}) {
+  const sentMailbox = messageIsSent(row);
   setText("message-detail-title", row.subject || "(无主题)", "(无主题)");
   setText("message-detail-sender", row.sender || "-", "-");
   setText("message-detail-recipients", row.recipients || "-", "-");
-  setText("message-detail-address", row.hme_address || "-", "-");
+  setText("message-detail-address-label", sentMailbox ? "发件地址" : "隐藏邮箱");
+  setText("message-detail-time-label", sentMailbox ? "发送时间" : "接收时间");
+  setText(
+    "message-detail-address",
+    sentMailbox ? row.hme_address || row.sender || "-" : row.hme_address || "-",
+    "-",
+  );
   setText("message-detail-time", formatFullTime(row.received_at), "-");
 
   const code = row.code || "";
@@ -1316,7 +1364,11 @@ function populateMessageDetail(row, { loading = false } = {}) {
   const body = loading ? "正在加载正文..." : (row.body || "(无正文)");
   setText("message-detail-body", body, "(无正文)");
   byId("message-detail-copy-body").disabled = loading || !row.body;
-  byId("message-detail-note").hidden = loading || row.body_complete !== false;
+  const detailNote = byId("message-detail-note");
+  detailNote.textContent = sentMailbox
+    ? "这封旧邮件目前只有本地摘要，再次同步邮件后可补全正文。"
+    : "这封旧邮件目前只有本地摘要，再次同步收件箱后可补全正文。";
+  detailNote.hidden = loading || row.body_complete !== false;
   const replyButton = byId("message-detail-reply-button");
   replyButton.disabled = loading || !row.can_reply_via_hme;
   replyButton.title = row.can_reply_via_hme
@@ -1368,6 +1420,17 @@ function renderMessages() {
   const body = byId("messages-body");
   const empty = byId("messages-empty");
   const rows = visibleMessages();
+  const sentMailbox = state.mailbox === "sent";
+  byId("code-strip").hidden = sentMailbox;
+  setText("message-address-heading", sentMailbox ? "发件地址" : "隐藏邮箱");
+  setText("message-contact-heading", sentMailbox ? "收件人" : "发件人");
+  byId("messages-table").setAttribute(
+    "aria-label",
+    sentMailbox ? "本地已发送邮件" : "本地收件箱邮件",
+  );
+  byId("message-search").placeholder = sentMailbox
+    ? "搜索收件人、主题或正文"
+    : "搜索发件人、主题或邮箱";
   clearElement(body);
   empty.hidden = rows.length > 0;
   if (!rows.length) {
@@ -1384,8 +1447,11 @@ function renderMessages() {
       setText("messages-empty-title", "暂无验证码邮件");
       setText("messages-empty-detail", "切换到全部邮件或同步收件箱");
     } else {
-      setText("messages-empty-title", "本地收件箱为空");
-      setText("messages-empty-detail", "配置 IMAP 后同步邮件");
+      setText("messages-empty-title", sentMailbox ? "暂无已发送邮件" : "本地收件箱为空");
+      setText(
+        "messages-empty-detail",
+        sentMailbox ? "同步邮件后显示服务器已发送文件夹" : "配置 IMAP 后同步邮件",
+      );
     }
   }
 
@@ -1400,8 +1466,18 @@ function renderMessages() {
     });
     tableRow.appendChild(makeCell("选择", makeMessageSelection(row)));
     tableRow.appendChild(makeCell("时间", createTextElement("time", "cell-secondary", formatTime(row.received_at))));
-    tableRow.appendChild(makeCell("隐藏邮箱", createTextElement("code", "cell-primary", row.hme_address || "-")));
-    tableRow.appendChild(makeCell("发件人", createTextElement("span", "cell-secondary", row.sender || "-")));
+    tableRow.appendChild(makeCell(
+      sentMailbox ? "发件地址" : "隐藏邮箱",
+      createTextElement("code", "cell-primary", row.hme_address || row.sender || "-"),
+    ));
+    tableRow.appendChild(makeCell(
+      sentMailbox ? "收件人" : "发件人",
+      createTextElement(
+        "span",
+        "cell-secondary",
+        sentMailbox ? row.recipients || "-" : row.sender || "-",
+      ),
+    ));
 
     const subject = document.createElement("button");
     subject.type = "button";
@@ -1545,7 +1621,18 @@ async function handleInboxSync() {
       body: { limit: 100 },
     }));
     state.selectedMessageIds.clear();
-    toast("收件箱同步完成", `新增 ${result.inserted} 封邮件`);
+    if (result.sentError) {
+      toast(
+        "收件箱已同步，已发送同步失败",
+        result.sentError,
+        "warning",
+      );
+    } else {
+      toast(
+        "邮件同步完成",
+        `收件箱新增 ${result.inboxInserted || 0} 封，已发送新增 ${result.sentInserted || 0} 封`,
+      );
+    }
     const refreshResults = await Promise.allSettled([
       loadStatus(),
       loadMessages(),
@@ -1711,8 +1798,19 @@ async function loadInboxConfig() {
   const config = await api("/api/inbox/config");
   state.inboxConfig = {
     configured: Boolean(config.configured),
+    folder: config.folder || "INBOX",
+    sentFolder: typeof config.sentFolder === "string" ? config.sentFolder : "",
     trashFolder: config.trashFolder || "Deleted Messages",
   };
+  if (state.mailbox === "sent" && !sentMailboxConfigured()) {
+    state.mailbox = "inbox";
+    state.messageFilter = "all";
+    state.selectedMessageIds.clear();
+  }
+  document.querySelectorAll("[data-mailbox]").forEach((button) => {
+    button.setAttribute("aria-pressed", String(button.dataset.mailbox === state.mailbox));
+  });
+  byId("imap-sent-folder").value = state.inboxConfig.sentFolder;
   byId("imap-trash-folder").value = state.inboxConfig.trashFolder;
   if (!config.configured) {
     renderMessages();
@@ -1737,6 +1835,7 @@ async function handleInboxConfigSave(event) {
     username: byId("imap-username").value.trim(),
     password: byId("imap-password").value,
     folder: byId("imap-folder").value.trim(),
+    sentFolder: byId("imap-sent-folder").value.trim(),
     trashFolder: byId("imap-trash-folder").value.trim(),
     useSsl: byId("imap-ssl").checked,
   };
@@ -1745,6 +1844,7 @@ async function handleInboxConfigSave(event) {
     byId("imap-password").value = "";
     toast("IMAP 已保存", "本地收件台配置已更新");
     await Promise.all([loadStatus(), loadInboxConfig()]);
+    await Promise.all([loadMessages(), loadRecentMessages()]);
   } catch (_error) {
     // withBusy reports the error.
   }
@@ -1790,6 +1890,10 @@ function setComposeTransport(transport, { force = false } = {}) {
   const replyLocked = Boolean(state.composeReplyMessageId);
   byId("compose-transport-smtp").setAttribute("aria-pressed", String(!hiddenMode));
   byId("compose-transport-icloud").setAttribute("aria-pressed", String(hiddenMode));
+  setText("compose-transport-icloud", replyLocked ? "隐藏回复" : "自动隐藏");
+  byId("compose-transport-icloud").title = replyLocked
+    ? "使用原邮件绑定的隐藏地址回复"
+    : "按收件人创建或复用隐藏地址";
   byId("compose-transport-smtp").disabled = (
     state.smtpSending || replyLocked || !state.smtpConfig?.configured
   );
@@ -1805,13 +1909,16 @@ function setComposeTransport(transport, { force = false } = {}) {
   byId("smtp-to").readOnly = replyLocked;
   setText("compose-kicker", hiddenMode ? "ICLOUD HIDE MY EMAIL" : "SMTP OUTBOX");
   setText("compose-title", replyLocked ? "回复邮件" : "写邮件");
-  setText("compose-sender-label", hiddenMode ? "隐藏发件地址" : "发件账户");
+  setText(
+    "compose-sender-label",
+    hiddenMode ? (replyLocked ? "原隐藏地址" : "发件规则") : "发件账户",
+  );
   setText(
     "compose-sender-account",
     hiddenMode
-      ? (state.composeReplyDetail?.hme_address || "iCloud 自动匹配")
+      ? (state.composeReplyDetail?.hme_address || "发送时由 Apple 创建或复用")
       : state.smtpConfig?.account,
-    hiddenMode ? "iCloud 自动匹配" : "未配置",
+    hiddenMode ? "发送时由 Apple 创建或复用" : "未配置",
   );
   return true;
 }
@@ -2662,7 +2769,19 @@ async function handleComposeSend(event) {
   resetComposeForm();
   closeCompose();
   if (result.transport === "icloud") {
-    toast("邮件已发送", `已通过 ${result.sender} 发出`);
+    loadAddresses().catch((error) => toast("地址列表未刷新", error.message, "error"));
+    loadStatus().catch((error) => toast("状态未刷新", error.message, "error"));
+    if (!result.addressRecorded) {
+      toast(
+        "邮件已发送，本地记录失败",
+        `${result.sender || "隐藏地址"} 未写入本地地址列表，请同步 iCloud 地址`,
+        "warning",
+      );
+    } else if (result.reusedExistingAddress) {
+      toast("已复用隐藏地址", `已通过 ${result.sender} 发出`);
+    } else {
+      toast("已创建隐藏地址并发送", `${result.sender}，并已加入地址列表`);
+    }
   } else {
     toast("邮件已提交", `SMTP 已接受 ${result.accepted} 个收件地址`);
   }
@@ -2736,6 +2855,33 @@ function bindFilters() {
   byId("address-search").addEventListener("input", (event) => {
     state.addressSearch = event.target.value;
     renderAddresses();
+  });
+  document.querySelectorAll("[data-mailbox]").forEach((button) => {
+    button.addEventListener("click", () => {
+      if (state.messageBatchBusy || state.inboxSyncing) {
+        return;
+      }
+      if (button.dataset.mailbox === "sent" && !sentMailboxConfigured()) {
+        return;
+      }
+      state.mailbox = button.dataset.mailbox;
+      if (state.mailbox === "sent") {
+        state.messageFilter = "all";
+      }
+      state.selectedMessageIds.clear();
+      document.querySelectorAll("[data-mailbox]").forEach((item) => {
+        item.setAttribute("aria-pressed", String(item === button));
+      });
+      document.querySelectorAll("[data-message-filter]").forEach((item) => {
+        const selected = item.dataset.messageFilter === state.messageFilter;
+        item.setAttribute("aria-pressed", String(selected));
+        item.disabled = state.mailbox === "sent"
+          && item.dataset.messageFilter === "codes";
+      });
+      renderInboxPushStatus(state.status?.inboxPush);
+      window.clearTimeout(state.messageSearchTimer);
+      loadMessages().catch((error) => toast("邮箱切换失败", error.message, "error"));
+    });
   });
   document.querySelectorAll("[data-message-filter]").forEach((button) => {
     button.addEventListener("click", () => {

@@ -7,10 +7,10 @@
     <meta name="color-scheme" content="light dark">
     <meta name="theme-color" content="#f4f6f8">
     <title>IC-VeilMail | 本地控制台</title>
-    <link rel="icon" href="/assets/favicon.svg?v=2.0.0-27" type="image/svg+xml">
-    <link rel="stylesheet" href="/assets/app.css?v=2.0.0-27">
+    <link rel="icon" href="/assets/favicon.svg?v=2.0.0-30" type="image/svg+xml">
+    <link rel="stylesheet" href="/assets/app.css?v=2.0.0-30">
     <script src="/assets/vendor/lucide.min.js" defer></script>
-    <script src="/assets/app.js?v=2.0.0-27" defer></script>
+    <script src="/assets/app.js?v=2.0.0-30" defer></script>
   </head>
   <body>
     <a class="skip-link" href="#main-content">跳到主要内容</a>
@@ -253,8 +253,12 @@
           <section class="view-panel" data-view-panel="inbox" aria-labelledby="view-title" hidden>
             <div class="view-toolbar">
               <div class="toolbar-cluster inbox-filter-tools">
+                <div class="segmented-control mailbox-filter" aria-label="邮箱文件夹">
+                  <button type="button" data-mailbox="inbox" aria-pressed="true">收件箱</button>
+                  <button type="button" data-mailbox="sent" aria-pressed="false" title="在设置中填写已发送文件夹后启用" disabled>已发送</button>
+                </div>
                 <div class="segmented-control message-filter" aria-label="邮件筛选">
-                  <button type="button" data-message-filter="all" aria-pressed="true">全部邮件</button>
+                  <button type="button" data-message-filter="all" aria-pressed="true">全部</button>
                   <button type="button" data-message-filter="codes" aria-pressed="false">仅验证码</button>
                 </div>
                 <label class="search-field message-search-field" for="message-search">
@@ -273,7 +277,7 @@
                 </button>
                 <button class="button button-secondary" id="sync-inbox-button" type="button">
                   <i data-lucide="refresh-cw" aria-hidden="true"></i>
-                  <span>同步收件箱</span>
+                  <span>同步邮件</span>
                 </button>
                 <button class="button button-primary" id="open-compose-button" type="button" data-open-compose>
                   <i data-lucide="square-pen" aria-hidden="true"></i>
@@ -296,7 +300,7 @@
               </div>
             </div>
 
-            <section class="code-strip" aria-labelledby="codes-strip-title">
+            <section class="code-strip" id="code-strip" aria-labelledby="codes-strip-title">
               <div class="section-heading compact-heading">
                 <div>
                   <span class="section-kicker">LATEST CODES</span>
@@ -313,7 +317,7 @@
             </label>
 
             <div class="table-surface inbox-table-surface">
-              <table class="data-table" aria-label="本地收件箱邮件">
+              <table class="data-table" id="messages-table" aria-label="本地收件箱邮件">
                 <thead>
                   <tr>
                     <th class="selection-column" scope="col">
@@ -322,8 +326,8 @@
                       </label>
                     </th>
                     <th scope="col">时间</th>
-                    <th scope="col">隐藏邮箱</th>
-                    <th scope="col">发件人</th>
+                    <th id="message-address-heading" scope="col">隐藏邮箱</th>
+                    <th id="message-contact-heading" scope="col">发件人</th>
                     <th scope="col">主题</th>
                     <th scope="col">验证码</th>
                     <th scope="col">操作</th>
@@ -421,10 +425,16 @@
                       </span>
                     </label>
                   </div>
-                  <label class="field form-span-all" for="imap-trash-folder">
-                    <span>废纸篓文件夹</span>
-                    <input id="imap-trash-folder" name="trashFolder" type="text" maxlength="255" value="Deleted Messages" required>
-                  </label>
+                  <div class="form-row form-span-all">
+                    <label class="field field-grow" for="imap-sent-folder">
+                      <span>已发送文件夹</span>
+                      <input id="imap-sent-folder" name="sentFolder" type="text" maxlength="255" placeholder="可选，例如 Sent Messages">
+                    </label>
+                    <label class="field field-grow" for="imap-trash-folder">
+                      <span>废纸篓文件夹</span>
+                      <input id="imap-trash-folder" name="trashFolder" type="text" maxlength="255" value="Deleted Messages" required>
+                    </label>
+                  </div>
                   <div class="form-actions form-span-all">
                     <button class="button button-primary" id="save-inbox-button" type="submit">
                       <i data-lucide="save" aria-hidden="true"></i>
@@ -597,11 +607,11 @@
             <dd id="message-detail-recipients">-</dd>
           </div>
           <div>
-            <dt>隐藏邮箱</dt>
+            <dt id="message-detail-address-label">隐藏邮箱</dt>
             <dd id="message-detail-address">-</dd>
           </div>
           <div>
-            <dt>接收时间</dt>
+            <dt id="message-detail-time-label">接收时间</dt>
             <dd id="message-detail-time">-</dd>
           </div>
         </dl>
@@ -639,11 +649,11 @@
         <div class="compose-sender">
           <div class="segmented-control compose-transport-toggle" role="group" aria-label="发件通道">
             <button id="compose-transport-smtp" type="button" aria-pressed="true">SMTP</button>
-            <button id="compose-transport-icloud" type="button" aria-pressed="false">隐藏地址</button>
+            <button id="compose-transport-icloud" type="button" aria-pressed="false" title="按收件人创建或复用隐藏地址">自动隐藏</button>
           </div>
           <div class="compose-sender-identity">
             <span id="compose-sender-label">发件账户</span>
-            <strong id="compose-sender-account">未配置</strong>
+            <strong id="compose-sender-account">发送时由 Apple 创建或复用</strong>
           </div>
         </div>
         <div class="compose-fields">

@@ -24,6 +24,8 @@ from hidemyemail_generator.icloud_mail import (
 )
 from hidemyemail_generator.inbox import (
     ADDRESS_STATES,
+    DEFAULT_FOLDER,
+    DEFAULT_SENT_FOLDER,
     MESSAGE_DELETE_ACTIONS,
     MESSAGE_OPERATION_RESOLUTIONS,
     ImapCapabilityError,
@@ -35,6 +37,7 @@ from hidemyemail_generator.inbox import (
     MessageOperationUnknownError,
     StaleMessageReferenceError,
     connect_db,
+    default_sent_folder_for_host,
     delete_message,
     delete_address,
     export_csv_files,
@@ -389,6 +392,7 @@ def _inbox_config_summary(config: WebConfig) -> dict[str, Any]:
         "port": inbox_config.port,
         "account": mask_account(inbox_config.username),
         "folder": inbox_config.folder,
+        "sentFolder": inbox_config.sent_folder,
         "trashFolder": inbox_config.trash_folder,
         "useSsl": inbox_config.use_ssl,
     }
@@ -740,15 +744,64 @@ async def handle_address_delete(request: web.Request) -> web.Response:
     )
 
 
+def _configured_mailbox_scope(
+    config: WebConfig,
+    box: str,
+) -> tuple[str | None, tuple[str, ...]]:
+    fallback_folder = None
+    if box == "inbox":
+        fallback_folder = DEFAULT_FOLDER
+    elif box == "sent":
+        fallback_folder = DEFAULT_SENT_FOLDER
+    try:
+        inbox_config = load_config(str(config.inbox_config_file))
+    except (FileNotFoundError, OSError, KeyError, TypeError, UnicodeError, ValueError):
+        return fallback_folder, ()
+    inbox_key = inbox_config.account_key_for(inbox_config.folder)
+    sent_key = (
+        inbox_config.account_key_for(inbox_config.sent_folder)
+        if inbox_config.sent_folder
+        else None
+    )
+    if box == "inbox":
+        return inbox_config.folder, (inbox_key,)
+    if box == "sent":
+        if not inbox_config.sent_folder:
+            return None, ()
+        return inbox_config.sent_folder, (sent_key,)
+    keys = (inbox_key,) if sent_key is None else (inbox_key, sent_key)
+    return None, keys
+
+
+def _configured_mailbox_folder(config: WebConfig, box: str) -> str | None:
+    folder, _account_keys = _configured_mailbox_scope(config, box)
+    return folder
+
+
+def _configured_account_keys(config: WebConfig) -> tuple[str, ...]:
+    _folder, account_keys = _configured_mailbox_scope(config, "all")
+    return account_keys
+
+
 def _read_messages(
-    config: WebConfig, only_codes: bool, limit: int, query: str
+    config: WebConfig,
+    only_codes: bool,
+    limit: int,
+    query: str,
+    folder: str | None,
+    account_keys: tuple[str, ...],
 ) -> list[dict]:
     conn = connect_db(str(config.db_file))
     try:
         return [
             dict(row)
             for row in list_messages(
-                conn, only_codes=only_codes, limit=limit, query=query
+                conn,
+                only_codes=only_codes,
+                limit=limit,
+                query=query,
+                folder=folder,
+                account_keys=account_keys,
             )
         ]
     finally:
@@ -757,6 +810,9 @@ def _read_messages(
 
 async def handle_messages(request: web.Request) -> web.Response:
     only_codes = request.query.get("codes", "false").lower() in {"1", "true", "yes"}
+    box = str(request.query.get("box") or ("inbox" if only_codes else "all")).lower()
+    if box not in {"all", "inbox", "sent"}:
+        raise ApiError(400, "Unsupported mailbox", "invalid_mailbox")
     query = str(request.query.get("q") or "").strip()
     if len(query) > 200:
         raise ApiError(400, "Message search is too long", "invalid_field")
@@ -767,16 +823,36 @@ async def handle_messages(request: web.Request) -> web.Response:
         maximum=MAX_LIST_LIMIT,
         default=100,
     )
+    config = request.app[CONFIG_KEY]
+    folder, account_keys = _configured_mailbox_scope(config, box)
+    if box == "sent" and account_keys == ():
+        raise ApiError(
+            409,
+            "Configure an IMAP sent folder before opening Sent",
+            "sent_mailbox_disabled",
+        )
     items = await asyncio.to_thread(
-        _read_messages, request.app[CONFIG_KEY], only_codes, limit, query
+        _read_messages,
+        config,
+        only_codes,
+        limit,
+        query,
+        folder,
+        account_keys,
     )
-    return _json_ok({"items": items, "total": len(items)})
+    return _json_ok(
+        {"items": items, "total": len(items), "box": box, "folder": folder}
+    )
 
 
 def _read_message_detail(config: WebConfig, message_id: int) -> dict | None:
     conn = connect_db(str(config.db_file))
     try:
-        row = get_message_detail(conn, message_id)
+        row = get_message_detail(
+            conn,
+            message_id,
+            account_keys=_configured_account_keys(config),
+        )
         if row is None:
             return None
         item = dict(row)
@@ -797,7 +873,10 @@ def _read_message_detail(config: WebConfig, message_id: int) -> dict | None:
         )
         item["reply_recipient"] = reply_recipient
         item["can_reply_via_hme"] = bool(
-            reply_recipient and SMTP_ADDRESS_RE.fullmatch(item.get("hme_address") or "")
+            item.get("folder")
+            != _configured_mailbox_folder(config, "sent")
+            and reply_recipient
+            and SMTP_ADDRESS_RE.fullmatch(item.get("hme_address") or "")
         )
         item.pop("uid", None)
         item.pop("message_id_header", None)
@@ -1076,6 +1155,25 @@ async def handle_inbox_config_put(request: web.Request) -> web.Response:
         character in trash_folder for character in "\r\n\x00"
     ):
         raise ApiError(400, "IMAP trash folder is invalid", "invalid_field")
+    if "sentFolder" in payload:
+        raw_sent_folder = payload.get("sentFolder")
+        if not isinstance(raw_sent_folder, str):
+            raise ApiError(400, "IMAP sent folder is invalid", "invalid_field")
+        sent_folder = raw_sent_folder.strip()
+    elif existing_config:
+        sent_folder = existing_config.sent_folder
+    else:
+        sent_folder = default_sent_folder_for_host(host)
+    if len(sent_folder) > 255 or any(
+        character in sent_folder for character in "\r\n\x00"
+    ):
+        raise ApiError(400, "IMAP sent folder is invalid", "invalid_field")
+    if sent_folder and sent_folder.casefold() == folder.casefold():
+        raise ApiError(
+            400,
+            "IMAP inbox and sent folders must be different",
+            "invalid_field",
+        )
     use_ssl = payload.get("useSsl", True)
     if not isinstance(use_ssl, bool):
         raise ApiError(400, "useSsl must be a boolean", "invalid_field")
@@ -1087,6 +1185,7 @@ async def handle_inbox_config_put(request: web.Request) -> web.Response:
         folder=folder,
         trash_folder=trash_folder,
         use_ssl=use_ssl,
+        sent_folder=sent_folder,
     )
     await asyncio.to_thread(save_config, inbox_config, str(config.inbox_config_file))
     await asyncio.to_thread(_ensure_db, config)
@@ -1155,18 +1254,33 @@ async def handle_inbox_sync(request: web.Request) -> web.Response:
         default=100,
     )
     inbox_config = _load_inbox_or_error(config)
+    sent_error = None
     try:
         push_service = request.app[INBOX_PUSH_SERVICE_KEY]
         if push_service is None:
-            inserted = await asyncio.to_thread(
+            inbox_inserted = await asyncio.to_thread(
                 sync_inbox, inbox_config, str(config.db_file), limit
             )
+            sent_inserted = []
+            if inbox_config.sent_folder:
+                try:
+                    sent_inserted = await asyncio.to_thread(
+                        sync_inbox,
+                        inbox_config.for_folder(inbox_config.sent_folder),
+                        str(config.db_file),
+                        limit,
+                    )
+                except Exception as exc:
+                    sent_error = _external_error_detail(exc, inbox_config.password)
         else:
-            inserted = await asyncio.to_thread(
-                push_service.sync_configured,
+            result = await asyncio.to_thread(
+                push_service.sync_mailboxes_configured,
                 limit,
                 reason="manual",
             )
+            inbox_inserted = result.inbox
+            sent_inserted = result.sent
+            sent_error = result.sent_error
     except InboxPushSyncError as exc:
         raise ApiError(
             502,
@@ -1176,7 +1290,16 @@ async def handle_inbox_sync(request: web.Request) -> web.Response:
     except Exception as exc:
         detail = _external_error_detail(exc, inbox_config.password)
         raise ApiError(502, f"IMAP sync failed: {detail}", "inbox_sync_failed") from exc
-    return _json_ok({"inserted": len(inserted), "messages": inserted[:20]})
+    inserted = [*inbox_inserted, *sent_inserted]
+    return _json_ok(
+        {
+            "inserted": len(inserted),
+            "inboxInserted": len(inbox_inserted),
+            "sentInserted": len(sent_inserted),
+            "sentError": sent_error,
+            "messages": inserted[:20],
+        }
+    )
 
 
 async def handle_message_delete(request: web.Request) -> web.Response:
@@ -1603,8 +1726,27 @@ async def handle_smtp_send(request: web.Request) -> web.Response:
 def _read_message_reply_context(config: WebConfig, message_id: int) -> dict | None:
     conn = connect_db(str(config.db_file))
     try:
-        row = get_message_reply_context(conn, message_id)
+        row = get_message_reply_context(
+            conn,
+            message_id,
+            account_keys=_configured_account_keys(config),
+        )
         return dict(row) if row is not None else None
+    finally:
+        conn.close()
+
+
+def _record_outbound_hidden_address(config: WebConfig, email: str) -> None:
+    conn = connect_db(str(config.db_file))
+    try:
+        upsert_address(
+            conn,
+            email,
+            state="used",
+            source="icloud",
+            note="Created or reused by iCloud outbound mail",
+            force_state=True,
+        )
     finally:
         conn.close()
 
@@ -1693,6 +1835,12 @@ async def handle_icloud_mail_send(request: web.Request) -> web.Response:
         )
         if context is None:
             raise ApiError(404, "Message was not found", "message_not_found")
+        if context.get("folder") == _configured_mailbox_folder(config, "sent"):
+            raise ApiError(
+                409,
+                "Sent messages cannot be used as Hide My Email reply routes",
+                "icloud_reply_unavailable",
+            )
         recipient = _single_stored_address(
             context.get("sender") or context.get("reply_to"),
             label="Reply recipient",
@@ -1765,6 +1913,18 @@ async def handle_icloud_mail_send(request: web.Request) -> web.Response:
             "icloud_send_failed",
         ) from exc
 
+    address_recorded = False
+    try:
+        await asyncio.to_thread(
+            _record_outbound_hidden_address,
+            config,
+            delivery.sender,
+        )
+        address_recorded = True
+    except Exception:
+        # Sending already succeeded; returning an error here could cause a duplicate retry.
+        LOGGER.exception("Could not record the outbound Hide My Email address")
+
     return _json_ok(
         {
             "transport": "icloud",
@@ -1772,6 +1932,7 @@ async def handle_icloud_mail_send(request: web.Request) -> web.Response:
             "recipient": delivery.recipient,
             "messageId": delivery.message_id,
             "reusedExistingAddress": delivery.reused_existing,
+            "addressRecorded": address_recorded,
         }
     )
 

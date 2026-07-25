@@ -44,8 +44,63 @@ class InboxConfigTests(unittest.TestCase):
 
         self.assertEqual(loaded, config)
         self.assertEqual(loaded.trash_folder, "Deleted Messages")
+        self.assertEqual(loaded.sent_folder, "Sent Messages")
         if os.name == "nt":
             self.assertNotIn("app-password", raw)
+
+    def test_old_config_defaults_to_icloud_sent_folder(self):
+        data = {
+            "host": "imap.mail.me.com",
+            "port": 993,
+            "username": "person@icloud.com",
+            "password": "app-password",
+            "folder": "INBOX",
+            "trash_folder": "Deleted Messages",
+            "use_ssl": True,
+        }
+        with tempfile.TemporaryDirectory() as tmpdir:
+            path = Path(tmpdir) / "inbox_config.json"
+            path.write_text(json.dumps(data), encoding="utf-8")
+
+            loaded = load_config(str(path))
+
+        self.assertEqual(loaded.sent_folder, "Sent Messages")
+
+    def test_old_non_icloud_config_disables_sent_folder(self):
+        data = {
+            "host": "imap.example.com",
+            "port": 993,
+            "username": "person@example.com",
+            "password": "app-password",
+            "folder": "INBOX",
+            "trash_folder": "Trash",
+            "use_ssl": True,
+        }
+        with tempfile.TemporaryDirectory() as tmpdir:
+            path = Path(tmpdir) / "inbox_config.json"
+            path.write_text(json.dumps(data), encoding="utf-8")
+
+            loaded = load_config(str(path))
+
+        self.assertEqual(loaded.sent_folder, "")
+
+    def test_rejects_same_inbox_and_sent_folder_in_saved_config(self):
+        data = {
+            "host": "imap.example.com",
+            "port": 993,
+            "username": "person@example.com",
+            "password": "app-password",
+            "folder": "INBOX",
+            "sent_folder": "inbox",
+            "trash_folder": "Trash",
+            "use_ssl": True,
+        }
+        with tempfile.TemporaryDirectory() as tmpdir:
+            path = Path(tmpdir) / "inbox_config.json"
+            path.write_text(json.dumps(data), encoding="utf-8")
+
+            with self.assertRaisesRegex(ValueError, "must be different"):
+                load_config(str(path))
 
     def test_rejects_invalid_saved_inbox_field_types(self):
         base = {
@@ -132,6 +187,76 @@ class AddressLabelTests(unittest.TestCase):
                 row = get_address(conn, "alias@icloud.com")
                 self.assertIsNotNone(row)
                 self.assertEqual(row["label"], "Later cloud label")
+            finally:
+                conn.close()
+
+    def test_inbox_discovery_does_not_downgrade_cloud_source(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            conn = connect_db(str(Path(tmpdir) / "inbox.db"))
+            try:
+                upsert_address(
+                    conn,
+                    "alias@icloud.com",
+                    source="icloud",
+                )
+                upsert_address(
+                    conn,
+                    "alias@icloud.com",
+                    source="inbox",
+                )
+
+                row = get_address(conn, "alias@icloud.com")
+                self.assertIsNotNone(row)
+                self.assertEqual(row["source"], "icloud")
+            finally:
+                conn.close()
+
+    def test_forced_state_marks_a_trashed_cloud_address_as_used(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            conn = connect_db(str(Path(tmpdir) / "inbox.db"))
+            try:
+                upsert_address(
+                    conn,
+                    "alias@icloud.com",
+                    state="trash",
+                    source="icloud",
+                )
+                upsert_address(
+                    conn,
+                    "alias@icloud.com",
+                    state="used",
+                    source="icloud",
+                    force_state=True,
+                )
+
+                row = get_address(conn, "alias@icloud.com")
+                self.assertIsNotNone(row)
+                self.assertEqual(row["state"], "used")
+                self.assertEqual(row["source"], "icloud")
+            finally:
+                conn.close()
+
+    def test_historical_sent_discovery_preserves_trashed_state(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            conn = connect_db(str(Path(tmpdir) / "inbox.db"))
+            try:
+                upsert_address(
+                    conn,
+                    "alias@icloud.com",
+                    state="trash",
+                    source="icloud",
+                )
+                upsert_address(
+                    conn,
+                    "alias@icloud.com",
+                    state="used",
+                    source="icloud",
+                    note="Seen in sent mailbox",
+                )
+
+                row = get_address(conn, "alias@icloud.com")
+                self.assertIsNotNone(row)
+                self.assertEqual(row["state"], "trash")
             finally:
                 conn.close()
 
@@ -266,6 +391,104 @@ class InboxSyncTests(unittest.TestCase):
             [call.args[2] for call in fetch_calls],
             ["(BODY.PEEK[])", "(BODY.PEEK[])", "(BODY.PEEK[])"],
         )
+
+    def test_sent_mailbox_uses_sender_as_hidden_address(self):
+        config = InboxConfig(
+            host="imap.mail.me.com",
+            port=993,
+            username="person@icloud.com",
+            password="app-password",
+            folder="Sent Messages",
+            sent_folder="Sent Messages",
+        )
+        message = EmailMessage()
+        message["From"] = "hidden-alias@icloud.com"
+        message["To"] = "recipient@example.com"
+        message["Subject"] = "Sent subject"
+        message.set_content("Sent body")
+        mailbox = Mock()
+        mailbox.select.return_value = ("OK", [b"1"])
+        mailbox.response.return_value = ("UIDVALIDITY", [b"42"])
+
+        def uid(command, *args):
+            if command == "search":
+                return "OK", [b"22"]
+            if command == "fetch":
+                return "OK", [(b"message metadata", message.as_bytes()), b")"]
+            raise AssertionError(f"Unexpected UID command: {command}")
+
+        mailbox.uid.side_effect = uid
+        with tempfile.TemporaryDirectory() as tmpdir:
+            db_file = str(Path(tmpdir) / "hidemyemail.db")
+            conn = connect_db(db_file)
+            try:
+                upsert_address(
+                    conn,
+                    "hidden-alias@icloud.com",
+                    source="icloud",
+                )
+            finally:
+                conn.close()
+            with patch(
+                "hidemyemail_generator.inbox.imaplib.IMAP4_SSL",
+                return_value=mailbox,
+            ):
+                inserted = sync_inbox(config, db_file=db_file, limit=100)
+            conn = connect_db(db_file)
+            try:
+                address = get_address(conn, "hidden-alias@icloud.com")
+            finally:
+                conn.close()
+
+        self.assertEqual(inserted[0]["hme_address"], "hidden-alias@icloud.com")
+        self.assertEqual(inserted[0]["recipients"], "recipient@example.com")
+        self.assertIsNone(inserted[0]["code"])
+        self.assertIsNotNone(address)
+        self.assertEqual(address["state"], "used")
+        self.assertEqual(address["source"], "icloud")
+
+    def test_sent_mailbox_does_not_treat_primary_account_as_hidden_address(self):
+        config = InboxConfig(
+            host="imap.mail.me.com",
+            port=993,
+            username="person@icloud.com",
+            password="app-password",
+            folder="Sent Messages",
+            sent_folder="Sent Messages",
+        )
+        message = EmailMessage()
+        message["From"] = "person@icloud.com"
+        message["To"] = "recipient@example.com"
+        message["Subject"] = "Sent from primary account"
+        message.set_content("Sent body")
+        mailbox = Mock()
+        mailbox.select.return_value = ("OK", [b"1"])
+        mailbox.response.return_value = ("UIDVALIDITY", [b"42"])
+
+        def uid(command, *args):
+            if command == "search":
+                return "OK", [b"23"]
+            if command == "fetch":
+                return "OK", [(b"message metadata", message.as_bytes()), b")"]
+            raise AssertionError(f"Unexpected UID command: {command}")
+
+        mailbox.uid.side_effect = uid
+        with tempfile.TemporaryDirectory() as tmpdir:
+            db_file = str(Path(tmpdir) / "hidemyemail.db")
+            conn = connect_db(db_file)
+            try:
+                upsert_address(conn, "person@icloud.com", source="icloud")
+            finally:
+                conn.close()
+            with patch(
+                "hidemyemail_generator.inbox.imaplib.IMAP4_SSL",
+                return_value=mailbox,
+            ):
+                inserted = sync_inbox(config, db_file=db_file, limit=100)
+
+        self.assertEqual(inserted[0]["hme_address"], "")
+        self.assertEqual(inserted[0]["sender"], "person@icloud.com")
+        self.assertEqual(inserted[0]["recipients"], "recipient@example.com")
 
     def test_sync_hydrates_full_body_for_existing_preview_row(self):
         config = InboxConfig(
@@ -770,6 +993,56 @@ class InboxDeletionTests(unittest.TestCase):
                 unittest.mock.call("EXPUNGE", "22"),
             ],
         )
+
+    def test_permanently_deletes_sent_message_from_same_account(self):
+        sent_config = InboxConfig(
+            host=self.config.host,
+            port=self.config.port,
+            username=self.config.username,
+            password=self.config.password,
+            folder=self.config.sent_folder,
+            trash_folder=self.config.trash_folder,
+            sent_folder=self.config.sent_folder,
+        )
+        mailbox = self._mailbox()
+        with tempfile.TemporaryDirectory() as tmpdir:
+            db_file = str(Path(tmpdir) / "hidemyemail.db")
+            conn = connect_db(db_file)
+            try:
+                cursor = conn.execute(
+                    """
+                    INSERT INTO messages(
+                        account_key, folder, uid, uid_validity, sender, subject,
+                        created_at
+                    )
+                    VALUES (?, ?, '22', '42', ?, ?, ?)
+                    """,
+                    (
+                        sent_config.account_key,
+                        sent_config.folder,
+                        "alias@icloud.com",
+                        "Sent message",
+                        "2026-07-25T00:00:00+00:00",
+                    ),
+                )
+                conn.commit()
+                message_id = int(cursor.lastrowid)
+            finally:
+                conn.close()
+
+            with patch(
+                "hidemyemail_generator.inbox.imaplib.IMAP4_SSL",
+                return_value=mailbox,
+            ):
+                result = delete_message(
+                    self.config,
+                    message_id,
+                    action="permanent",
+                    db_file=db_file,
+                )
+
+        self.assertEqual(result.folder, "Sent Messages")
+        mailbox.select.assert_called_once_with('"Sent Messages"', readonly=False)
 
     def test_rejects_a_real_read_only_mailbox_response(self):
         mailbox = self._mailbox()

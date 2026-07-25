@@ -21,7 +21,7 @@ IC-VeilMail turns the original Hide My Email command-line workflow into a comple
 - Generate and reserve iCloud Hide My Email addresses with labels.
 - Sync existing aliases and edit labels in iCloud or only in the local database.
 - Track aliases as available, used, or trashed; permanently delete eligible cloud aliases after confirmation.
-- Receive mail through IMAP, keep the inbox current with IMAP IDLE, and extract verification codes locally.
+- Sync inbox and sent mail through IMAP, keep the inbox current with IMAP IDLE, and extract verification codes locally.
 - Search, inspect, select, move, and permanently delete mailbox messages.
 - Send new mail or reply from the matching Hide My Email address by reusing the saved iCloud web session.
 - Send plain-text or rich HTML mail with CC, BCC, attachments, and CID-backed inline images through a separately configured SMTP account.
@@ -73,10 +73,15 @@ Configure IMAP in **Settings** to receive forwarded mail. For iCloud Mail, use:
 - SSL: enabled
 - Account: your full iCloud Mail address
 - Password: an Apple app-specific password
+- Inbox folder: `INBOX`
+- Sent folder: `Sent Messages`
+- Trash folder: `Deleted Messages`
+
+The mail console can switch between **Inbox / Sent**. IMAP IDLE watches only the inbox; **Sync Mail** refreshes both configured folders. The Sent folder is optional: leave it blank to disable the Sent view, or set the provider's actual folder name. Existing iCloud configurations migrate to `Sent Messages` automatically.
 
 The compose window provides two outbound modes:
 
-- **Hide My Email** uses the saved iCloud Cookie, accepts exactly one recipient, and asks iCloud to create or reuse the recipient-specific hidden sender. Replies use the Apple relay route stored with the received message and are checked against the original hidden address on the server.
+- **Hide My Email** uses the saved iCloud Cookie, accepts exactly one recipient, and asks iCloud to create or reuse the recipient-specific hidden sender. The compose UI labels this behavior as **Auto Hide** because Apple does not expose an arbitrary existing-alias selector. After delivery, the sender is recorded locally when possible; a local write failure is reported without retrying the already-sent message. Replies use the Apple relay route stored with the received message and are checked against the original hidden address on the server.
 - **SMTP** uses a separately configured mail account and supports CC, BCC, attachments, and inline images.
 
 Configure SMTP when you need the second mode:

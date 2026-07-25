@@ -28,6 +28,7 @@ DEFAULT_DB_FILE = "hidemyemail.db"
 DEFAULT_INBOX_CONFIG_FILE = "inbox_config.json"
 DEFAULT_EXPORT_DIR = "exports"
 DEFAULT_FOLDER = "INBOX"
+DEFAULT_SENT_FOLDER = "Sent Messages"
 DEFAULT_TRASH_FOLDER = "Deleted Messages"
 DEFAULT_IMAP_TIMEOUT_SECONDS = 30
 IMAP_UINT32_MAX = 4_294_967_295
@@ -67,6 +68,7 @@ class InboxConfig:
     folder: str = DEFAULT_FOLDER
     trash_folder: str = DEFAULT_TRASH_FOLDER
     use_ssl: bool = True
+    sent_folder: str = DEFAULT_SENT_FOLDER
 
     def __post_init__(self) -> None:
         text_fields = {
@@ -81,6 +83,12 @@ class InboxConfig:
                 raise ValueError(f"{label} is required")
             if len(value) > maximum or any(char in value for char in "\r\n\x00"):
                 raise ValueError(f"{label} is invalid")
+        if not isinstance(self.sent_folder, str):
+            raise ValueError("IMAP sent folder is invalid")
+        if len(self.sent_folder) > 255 or any(
+            char in self.sent_folder for char in "\r\n\x00"
+        ):
+            raise ValueError("IMAP sent folder is invalid")
         if type(self.port) is not int or not 1 <= self.port <= 65535:
             raise ValueError("IMAP port must be between 1 and 65535")
         if type(self.use_ssl) is not bool:
@@ -88,8 +96,11 @@ class InboxConfig:
 
     @property
     def account_key(self) -> str:
+        return self.account_key_for(self.folder)
+
+    def account_key_for(self, folder: str) -> str:
         identity = {
-            "folder": self.folder,
+            "folder": folder,
             "host": self.host.casefold(),
             "port": int(self.port),
             "ssl": bool(self.use_ssl),
@@ -100,6 +111,18 @@ class InboxConfig:
             ensure_ascii=True,
             separators=(",", ":"),
             sort_keys=True,
+        )
+
+    def for_folder(self, folder: str) -> "InboxConfig":
+        return InboxConfig(
+            host=self.host,
+            port=self.port,
+            username=self.username,
+            password=self.password,
+            folder=folder,
+            trash_folder=self.trash_folder,
+            sent_folder=self.sent_folder,
+            use_ssl=self.use_ssl,
         )
 
     @property
@@ -256,20 +279,40 @@ def load_config(config_file: str = DEFAULT_INBOX_CONFIG_FILE) -> InboxConfig:
     password = data["password"]
     if not isinstance(password, str):
         raise ValueError("The saved IMAP password must be text")
-    return InboxConfig(
-        host=data["host"],
+    host = data["host"]
+    sent_folder = data.get("sent_folder", default_sent_folder_for_host(host))
+    config = InboxConfig(
+        host=host,
         port=port,
         username=data["username"],
         password=reveal_local_secret(password),
         folder=data.get("folder", DEFAULT_FOLDER),
         trash_folder=data.get("trash_folder", DEFAULT_TRASH_FOLDER),
+        sent_folder=sent_folder,
         use_ssl=use_ssl,
     )
+    _validate_mailbox_roles(config)
+    return config
+
+
+def default_sent_folder_for_host(host: str) -> str:
+    if isinstance(host, str) and host.strip().casefold() == "imap.mail.me.com":
+        return DEFAULT_SENT_FOLDER
+    return ""
+
+
+def _validate_mailbox_roles(config: InboxConfig) -> None:
+    if (
+        config.sent_folder
+        and config.sent_folder.casefold() == config.folder.casefold()
+    ):
+        raise ValueError("IMAP inbox and sent folders must be different")
 
 
 def save_config(
     config: InboxConfig, config_file: str = DEFAULT_INBOX_CONFIG_FILE
 ) -> None:
+    _validate_mailbox_roles(config)
     data = {
         "host": config.host,
         "port": config.port,
@@ -277,6 +320,7 @@ def save_config(
         "password": protect_local_secret(config.password),
         "folder": config.folder,
         "trash_folder": config.trash_folder,
+        "sent_folder": config.sent_folder,
         "use_ssl": config.use_ssl,
     }
     write_private_json(config_file, data)
@@ -300,6 +344,8 @@ def upsert_address(
     state: str = "unused",
     source: str = "manual",
     note: str = "",
+    *,
+    force_state: bool = False,
 ) -> None:
     if state not in ADDRESS_STATES:
         raise ValueError(f"Unsupported address state: {state}")
@@ -314,14 +360,20 @@ def upsert_address(
                 ELSE COALESCE(NULLIF(excluded.label, ''), addresses.label)
             END,
             state = CASE
+                WHEN ? THEN excluded.state
                 WHEN addresses.state = 'unused' THEN excluded.state
                 ELSE addresses.state
             END,
-            source = excluded.source,
+            source = CASE
+                WHEN addresses.source IN ('icloud', 'generated')
+                     AND excluded.source NOT IN ('icloud', 'generated')
+                THEN addresses.source
+                ELSE excluded.source
+            END,
             note = COALESCE(NULLIF(excluded.note, ''), addresses.note),
             updated_at = excluded.updated_at
         """,
-        (email, label, state, source, note, now, now),
+        (email, label, state, source, note, now, now, int(force_state)),
     )
     conn.commit()
 
@@ -509,7 +561,12 @@ def header_message_ids(message: EmailMessage, names: Iterable[str]) -> list[str]
 
 
 def find_hme_address(
-    conn: sqlite3.Connection, message: EmailMessage, body: str
+    conn: sqlite3.Connection,
+    message: EmailMessage,
+    body: str,
+    *,
+    sent_mailbox: bool = False,
+    account_username: str = "",
 ) -> tuple[str, str]:
     recipient_headers = [
         "To",
@@ -522,6 +579,21 @@ def find_hme_address(
         "Cc",
     ]
     recipients = header_addresses(message, recipient_headers)
+    if sent_mailbox:
+        senders = header_addresses(message, ["From", "Sender", "Resent-From"])
+        known = {
+            row["email"].casefold(): row["source"]
+            for row in conn.execute("SELECT email, source FROM addresses").fetchall()
+        }
+        account = account_username.casefold()
+        for email in senders:
+            normalized = email.casefold()
+            if normalized == account:
+                continue
+            if known.get(normalized) in {"icloud", "generated"}:
+                return email, ", ".join(recipients)
+        return "", ", ".join(recipients)
+
     haystack = "\n".join(
         [message.get(name, "") for name in recipient_headers] + [body]
     ).lower()
@@ -552,8 +624,15 @@ def message_to_record(
     message_ids = header_message_ids(message, ["Message-ID"])
     references = header_message_ids(message, ["References"])
     body = get_message_body(message)
-    hme_address, recipients = find_hme_address(conn, message, body)
-    code = extract_verification_code(subject, body)
+    sent_mailbox = config.folder.casefold() == config.sent_folder.casefold()
+    hme_address, recipients = find_hme_address(
+        conn,
+        message,
+        body,
+        sent_mailbox=sent_mailbox,
+        account_username=config.username,
+    )
+    code = None if sent_mailbox else extract_verification_code(subject, body)
     preview = normalize_space(body)[:500]
     received_at = parse_received_at(message)
 
@@ -574,6 +653,9 @@ def message_to_record(
         "body_text": body,
         "received_at": received_at,
         "created_at": utc_now(),
+        "address_state": "used" if sent_mailbox else "unused",
+        "address_source": "icloud" if sent_mailbox else "inbox",
+        "address_note": "Seen in sent mailbox" if sent_mailbox else "Seen in inbox",
     }
 
 
@@ -602,9 +684,9 @@ def insert_message(conn: sqlite3.Connection, record: dict) -> bool:
         upsert_address(
             conn,
             record["hme_address"],
-            state="unused",
-            source="inbox",
-            note="Seen in inbox",
+            state=record.get("address_state", "unused"),
+            source=record.get("address_source", "inbox"),
+            note=record.get("address_note", "Seen in inbox"),
         )
     conn.commit()
     return True
@@ -752,6 +834,12 @@ def sync_inbox(
 
         _raise_if_sync_cancelled(cancel_check)
         _prepare_message_epoch(conn, config, uid_validity)
+        if config.folder.casefold() == config.sent_folder.casefold():
+            conn.execute(
+                "UPDATE messages SET code = NULL WHERE account_key = ? AND folder = ?",
+                (config.account_key, config.folder),
+            )
+            conn.commit()
         _remove_missing_messages(conn, config, server_uids)
         existing_rows = conn.execute(
             """
@@ -1029,7 +1117,7 @@ def _claim_message_operation(
         ).fetchone()
         if row is None:
             raise MessageNotFoundError("Message was not found")
-        if row["account_key"] != config.account_key:
+        if row["account_key"] != config.account_key_for(row["folder"]):
             raise StaleMessageReferenceError(
                 "The message belongs to a different inbox configuration. Re-sync first."
             )
@@ -1250,7 +1338,7 @@ def resolve_message_operation(
         ).fetchone()
         if message is None:
             raise MessageNotFoundError("Message was not found")
-        if message["account_key"] != config.account_key:
+        if message["account_key"] != config.account_key_for(message["folder"]):
             raise StaleMessageReferenceError(
                 "The message belongs to a different inbox configuration. Re-sync first."
             )
@@ -1446,16 +1534,45 @@ def delete_message(
         conn.close()
 
 
+def _account_key_filter(
+    column: str,
+    account_keys: Iterable[str] | None,
+) -> tuple[str, list[str]]:
+    if account_keys is None:
+        return "", []
+    keys = tuple(
+        dict.fromkeys(
+            key for key in account_keys if isinstance(key, str) and key
+        )
+    )
+    if not keys:
+        return "0 = 1", []
+    placeholders = ",".join("?" for _ in keys)
+    return f"{column} IN ({placeholders})", list(keys)
+
+
 def list_messages(
     conn: sqlite3.Connection,
     only_codes: bool = False,
     limit: int = 50,
     query: str = "",
+    folder: str | None = None,
+    account_keys: Iterable[str] | None = None,
 ) -> list[sqlite3.Row]:
     clauses: list[str] = []
     parameters: list[object] = []
     if only_codes:
         clauses.append("m.code IS NOT NULL AND m.code != ''")
+    if folder is not None:
+        clauses.append("m.folder = ?")
+        parameters.append(folder)
+    account_clause, account_parameters = _account_key_filter(
+        "m.account_key",
+        account_keys,
+    )
+    if account_clause:
+        clauses.append(account_clause)
+        parameters.extend(account_parameters)
     if query:
         escaped = query.replace("!", "!!").replace("%", "!%").replace("_", "!_")
         pattern = f"%{escaped}%"
@@ -1483,6 +1600,7 @@ def list_messages(
     return conn.execute(
         f"""
         SELECT m.id, m.folder, m.received_at, m.hme_address, m.sender,
+            m.recipients,
             m.subject, m.code, m.body_preview,
             op.action AS operation_action,
             op.state AS operation_state,
@@ -1502,31 +1620,51 @@ def list_messages(
 def get_message_detail(
     conn: sqlite3.Connection,
     message_id: int,
+    account_keys: Iterable[str] | None = None,
 ) -> sqlite3.Row | None:
+    clauses = ["id = ?"]
+    parameters: list[object] = [message_id]
+    account_clause, account_parameters = _account_key_filter(
+        "account_key",
+        account_keys,
+    )
+    if account_clause:
+        clauses.append(account_clause)
+        parameters.extend(account_parameters)
     return conn.execute(
-        """
+        f"""
         SELECT id, folder, received_at, hme_address, sender, recipients,
             reply_to, subject, code, body_preview, body_text,
             uid, message_id_header, references_header
         FROM messages
-        WHERE id = ?
+        WHERE {' AND '.join(clauses)}
         """,
-        (message_id,),
+        parameters,
     ).fetchone()
 
 
 def get_message_reply_context(
     conn: sqlite3.Connection,
     message_id: int,
+    account_keys: Iterable[str] | None = None,
 ) -> sqlite3.Row | None:
+    clauses = ["id = ?"]
+    parameters: list[object] = [message_id]
+    account_clause, account_parameters = _account_key_filter(
+        "account_key",
+        account_keys,
+    )
+    if account_clause:
+        clauses.append(account_clause)
+        parameters.extend(account_parameters)
     return conn.execute(
-        """
+        f"""
         SELECT id, folder, uid, sender, reply_to, hme_address, subject,
             message_id_header, references_header
         FROM messages
-        WHERE id = ?
+        WHERE {' AND '.join(clauses)}
         """,
-        (message_id,),
+        parameters,
     ).fetchone()
 
 
@@ -1543,19 +1681,18 @@ def export_csv_files(
     }
     queries = {
         "addresses": "SELECT email, label, state, source, note, created_at, updated_at FROM addresses ORDER BY updated_at DESC",
-        "messages": "SELECT received_at, hme_address, sender, subject, code, body_preview FROM messages ORDER BY COALESCE(received_at, created_at) DESC",
+        "messages": "SELECT folder, received_at, hme_address, sender, recipients, subject, code, body_preview FROM messages ORDER BY COALESCE(received_at, created_at) DESC",
     }
     try:
         for key, query in queries.items():
-            rows = conn.execute(query).fetchall()
+            cursor = conn.execute(query)
+            rows = cursor.fetchall()
             with outputs[key].open("w", newline="", encoding="utf-8-sig") as f:
                 writer = csv.writer(f)
-                if rows:
-                    writer.writerow(rows[0].keys())
-                    for row in rows:
-                        writer.writerow([row[column] for column in row.keys()])
-                else:
-                    writer.writerow([])
+                columns = [column[0] for column in cursor.description or ()]
+                writer.writerow(columns)
+                for row in rows:
+                    writer.writerow([row[column] for column in columns])
             secure_private_file(outputs[key])
         return outputs
     finally:

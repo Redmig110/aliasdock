@@ -2408,6 +2408,10 @@ code.cell-primary {
   border-left-color: var(--danger);
 }
 
+.toast.is-warning {
+  border-left-color: var(--amber);
+}
+
 .toast .lucide {
   width: 18px;
   height: 18px;
@@ -2416,6 +2420,10 @@ code.cell-primary {
 
 .toast.is-error .lucide {
   color: var(--danger);
+}
+
+.toast.is-warning .lucide {
+  color: var(--amber);
 }
 
 .toast strong {
@@ -2750,12 +2758,14 @@ code.cell-primary {
   }
 
   .state-filter,
+  .mailbox-filter,
   .message-filter {
     width: 100%;
     overflow-x: auto;
   }
 
   .state-filter button,
+  .mailbox-filter button,
   .message-filter button {
     min-width: max-content;
   }

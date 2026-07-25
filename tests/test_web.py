@@ -11,6 +11,7 @@ from aiohttp.test_utils import TestClient, TestServer
 from click.testing import CliRunner
 
 from hidemyemail_generator.inbox import (
+    InboxConfig,
     MessageDeletion,
     MessageOperationConflictError,
     MessageOperationInProgressError,
@@ -19,6 +20,7 @@ from hidemyemail_generator.inbox import (
     connect_db,
     get_address,
     load_config,
+    save_config,
     upsert_address,
 )
 from hidemyemail_generator.icloud_mail import ICloudMailDelivery
@@ -104,6 +106,25 @@ class WebApplicationTests(unittest.IsolatedAsyncioTestCase):
         await self.client.close()
         self.tempdir.cleanup()
 
+    def _save_inbox_config(
+        self,
+        *,
+        username: str = "person@example.com",
+        sent_folder: str = "Sent Messages",
+    ) -> InboxConfig:
+        config = InboxConfig(
+            host="imap.example.com",
+            port=993,
+            username=username,
+            password="app-password",
+            folder="INBOX",
+            sent_folder=sent_folder,
+            trash_folder="Trash",
+            use_ssl=True,
+        )
+        save_config(config, str(self.config.inbox_config_file))
+        return config
+
     async def test_serves_dashboard_with_security_headers(self):
         response = await self.client.get("/")
 
@@ -116,7 +137,7 @@ class WebApplicationTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("<strong>IC-VeilMail</strong>", page)
         self.assertIn('data-lucide="cloud"', page)
         self.assertNotIn('data-lucide="shield-check"', page)
-        self.assertIn('/assets/favicon.svg?v=2.0.0-27', page)
+        self.assertIn('/assets/favicon.svg?v=2.0.0-30', page)
         self.assertIn('id="smtp-config-form"', page)
         self.assertIn('id="compose-dialog"', page)
         self.assertIn('id="compose-rich-body"', page)
@@ -125,13 +146,22 @@ class WebApplicationTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn('id="compose-inline-image-button"', page)
         self.assertIn('id="compose-transport-smtp"', page)
         self.assertIn('id="compose-transport-icloud"', page)
+        self.assertIn(">自动隐藏</button>", page)
+        self.assertIn("发送时由 Apple 创建或复用", page)
+        self.assertNotIn("iCloud 自动匹配", page)
         self.assertIn('id="message-detail-reply-button"', page)
+        self.assertIn('id="message-detail-address-label"', page)
+        self.assertIn('id="message-detail-time-label"', page)
         self.assertIn("0 / 10 个 · 正文图片 0 · 0 B / 14 MB", page)
         self.assertIn('id="imap-trash-folder"', page)
+        self.assertIn('id="imap-sent-folder"', page)
+        self.assertNotIn('value="Sent Messages" required', page)
+        self.assertIn('data-mailbox="inbox"', page)
+        self.assertIn('data-mailbox="sent"', page)
         self.assertIn('id="message-resolution-dialog"', page)
         self.assertIn('id="message-detail-dialog"', page)
-        self.assertIn('/assets/app.css?v=2.0.0-27', page)
-        self.assertIn('/assets/app.js?v=2.0.0-27', page)
+        self.assertIn('/assets/app.css?v=2.0.0-30', page)
+        self.assertIn('/assets/app.js?v=2.0.0-30', page)
         self.assertIn('id="message-search"', page)
         self.assertIn('aria-label="搜索邮件"', page)
         self.assertIn('id="select-all-messages"', page)
@@ -219,6 +249,12 @@ class WebApplicationTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn('handleComposeEditorPaste', script)
         self.assertIn('handleComposeEditorDrop', script)
         self.assertIn('body.inlineImages = inlineImages', script)
+        self.assertIn('result.reusedExistingAddress', script)
+        self.assertIn('loadAddresses().catch', script)
+        self.assertIn('statusLoadRequestId', script)
+        self.assertIn('addressLoadRequestId', script)
+        self.assertIn('邮件已发送，本地记录失败', script)
+        self.assertIn('params.set("box", state.mailbox)', script)
 
     async def test_status_initializes_empty_local_store(self):
         response = await self.client.get("/api/status")
@@ -316,6 +352,7 @@ class WebApplicationTests(unittest.IsolatedAsyncioTestCase):
         return data
 
     async def test_searches_messages_across_mail_metadata(self):
+        active_config = self._save_inbox_config()
         conn = connect_db(str(self.config.db_file))
         try:
             conn.executemany(
@@ -328,7 +365,7 @@ class WebApplicationTests(unittest.IsolatedAsyncioTestCase):
                 """,
                 [
                     (
-                        "account-one",
+                        active_config.account_key,
                         "1",
                         "billing@example.com",
                         "person@example.com",
@@ -339,7 +376,7 @@ class WebApplicationTests(unittest.IsolatedAsyncioTestCase):
                         "2026-07-25T00:00:00+00:00",
                     ),
                     (
-                        "account-one",
+                        active_config.account_key,
                         "2",
                         "security@example.com",
                         "security-user@example.com",
@@ -350,7 +387,7 @@ class WebApplicationTests(unittest.IsolatedAsyncioTestCase):
                         "2026-07-25T00:01:00+00:00",
                     ),
                     (
-                        "account-one",
+                        active_config.account_key,
                         "3",
                         "updates@example.com",
                         "percent_user@example.com",
@@ -372,10 +409,14 @@ class WebApplicationTests(unittest.IsolatedAsyncioTestCase):
                     source_uid_validity, source_uid, destination_folder,
                     state, lease_until, updated_at
                 )
-                VALUES (?, 'trash', 'account-one', 'INBOX', '42', '2',
+                VALUES (?, 'trash', ?, 'INBOX', '42', '2',
                         'Old Trash', 'copy_unknown', 0, ?)
                 """,
-                (message_id, "2026-07-25T00:03:00+00:00"),
+                (
+                    message_id,
+                    active_config.account_key,
+                    "2026-07-25T00:03:00+00:00",
+                ),
             )
             conn.commit()
         finally:
@@ -411,6 +452,7 @@ class WebApplicationTests(unittest.IsolatedAsyncioTestCase):
                     )
 
     async def test_returns_full_body_only_from_message_detail_endpoint(self):
+        active_config = self._save_inbox_config()
         full_body = "First line\n\nSecond line\n<script>alert('blocked')</script>"
         conn = connect_db(str(self.config.db_file))
         try:
@@ -421,12 +463,13 @@ class WebApplicationTests(unittest.IsolatedAsyncioTestCase):
                     recipients, hme_address, subject, code, body_preview, body_text,
                     received_at, created_at
                 )
-                VALUES ('account-one', 'INBOX', 'detail-1', '42',
+                VALUES (?, 'INBOX', 'detail-1', '42',
                         'sender@example.com', 'relay@icloud.com', 'person@example.com',
                         'alias@icloud.com', 'Complete message', '824913',
                         'First line Second line', ?, ?, ?)
                 """,
                 (
+                    active_config.account_key,
                     full_body,
                     "2026-07-25T00:01:00+00:00",
                     "2026-07-25T00:01:00+00:00",
@@ -439,12 +482,15 @@ class WebApplicationTests(unittest.IsolatedAsyncioTestCase):
                     account_key, folder, uid, uid_validity, sender, recipients,
                     hme_address, subject, code, body_preview, created_at
                 )
-                VALUES ('account-one', 'INBOX', 'detail-2', '42',
+                VALUES (?, 'INBOX', 'detail-2', '42',
                         'legacy@example.com', 'person@example.com',
                         'alias@icloud.com', 'Legacy message', '',
                         'Only the saved preview', ?)
                 """,
-                ("2026-07-25T00:02:00+00:00",),
+                (
+                    active_config.account_key,
+                    "2026-07-25T00:02:00+00:00",
+                ),
             )
             legacy_message_id = legacy_cursor.lastrowid
             conn.commit()
@@ -482,6 +528,43 @@ class WebApplicationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(response.status, 404)
         self.assertEqual(missing["error"]["code"], "message_not_found")
 
+    async def test_missing_or_invalid_inbox_config_hides_cached_messages(self):
+        conn = connect_db(str(self.config.db_file))
+        try:
+            cursor = conn.execute(
+                """
+                INSERT INTO messages(
+                    account_key, folder, uid, sender, subject, body_preview,
+                    created_at
+                )
+                VALUES ('stale-account', 'INBOX', 'stale-1',
+                        'sender@example.com', 'Cached message', 'Private body', ?)
+                """,
+                ("2026-07-25T00:01:00+00:00",),
+            )
+            message_id = int(cursor.lastrowid)
+            conn.commit()
+        finally:
+            conn.close()
+
+        for invalid_config in (None, "{not-json"):
+            if invalid_config is not None:
+                self.config.inbox_config_file.write_text(
+                    invalid_config,
+                    encoding="utf-8",
+                )
+
+            with self.subTest(invalid_config=invalid_config):
+                response = await self.client.get("/api/messages")
+                listing = await response.json()
+                self.assertEqual(response.status, 200)
+                self.assertEqual(listing["data"]["total"], 0)
+
+                response = await self.client.get(f"/api/messages/{message_id}")
+                detail = await response.json()
+                self.assertEqual(response.status, 404)
+                self.assertEqual(detail["error"]["code"], "message_not_found")
+
     async def test_sends_with_hidden_address_from_saved_cookie(self):
         self.config.cookie_file.write_text(
             "X-APPLE-WEBAUTH-USER=test; session=private",
@@ -508,7 +591,7 @@ class WebApplicationTests(unittest.IsolatedAsyncioTestCase):
                         sender="hidden@icloud.com",
                         recipient="recipient@example.com",
                         message_id="sent-guid",
-                        reused_existing=True,
+                        reused_existing=False,
                     )
                 ),
             ) as sender,
@@ -527,11 +610,22 @@ class WebApplicationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(response.status, 200)
         self.assertEqual(payload["data"]["sender"], "hidden@icloud.com")
         self.assertEqual(payload["data"]["transport"], "icloud")
+        self.assertFalse(payload["data"]["reusedExistingAddress"])
+        self.assertTrue(payload["data"]["addressRecorded"])
         self.assertNotIn("private", str(payload))
         self.assertEqual(sender.await_args.kwargs["recipient"], "recipient@example.com")
         self.assertIsNone(sender.await_args.kwargs["reply"])
+        conn = connect_db(str(self.config.db_file))
+        try:
+            address = get_address(conn, "hidden@icloud.com")
+            self.assertIsNotNone(address)
+            self.assertEqual(address["state"], "used")
+            self.assertEqual(address["source"], "icloud")
+        finally:
+            conn.close()
 
     async def test_hidden_address_reply_uses_server_stored_route_and_sender(self):
+        active_config = self._save_inbox_config()
         self.config.cookie_file.write_text(
             "X-APPLE-WEBAUTH-USER=test; session=private",
             encoding="utf-8",
@@ -545,14 +639,17 @@ class WebApplicationTests(unittest.IsolatedAsyncioTestCase):
                     recipients, hme_address, subject, message_id_header,
                     references_header, body_preview, body_text, created_at
                 )
-                VALUES ('account-one', 'INBOX', '27', '42',
+                VALUES (?, 'INBOX', '27', '42',
                         'original-sender@example.com', 'relay@icloud.com',
                         'hidden@icloud.com',
                         'hidden@icloud.com', 'Original subject',
                         '<current@example.com>', '<first@example.com>',
                         'Original body', 'Original body', ?)
                 """,
-                ("2026-07-25T00:01:00+00:00",),
+                (
+                    active_config.account_key,
+                    "2026-07-25T00:01:00+00:00",
+                ),
             )
             message_id = int(cursor.lastrowid)
             conn.commit()
@@ -596,6 +693,112 @@ class WebApplicationTests(unittest.IsolatedAsyncioTestCase):
             call["reply"].references,
             ("<first@example.com>", "<current@example.com>"),
         )
+
+    async def test_hidden_address_reply_rejects_cached_message_from_other_account(self):
+        self.config.cookie_file.write_text(
+            "X-APPLE-WEBAUTH-USER=test; session=private",
+            encoding="utf-8",
+        )
+        await self.client.put(
+            "/api/inbox/config",
+            json={
+                "host": "imap.example.com",
+                "port": 993,
+                "username": "person@example.com",
+                "password": "app-password",
+                "folder": "INBOX",
+                "sentFolder": "Sent Messages",
+                "trashFolder": "Trash",
+                "useSsl": True,
+            },
+        )
+        other_config = InboxConfig(
+            host="imap.example.com",
+            port=993,
+            username="other@example.com",
+            password="other-password",
+            sent_folder="Sent Messages",
+            trash_folder="Trash",
+        )
+        conn = connect_db(str(self.config.db_file))
+        try:
+            cursor = conn.execute(
+                """
+                INSERT INTO messages(
+                    account_key, folder, uid, uid_validity, sender, recipients,
+                    hme_address, subject, body_preview, created_at
+                )
+                VALUES (?, 'INBOX', '91', '42', 'sender@example.com',
+                        'hidden@icloud.com', 'hidden@icloud.com',
+                        'Other account message', 'Body', ?)
+                """,
+                (
+                    other_config.account_key,
+                    "2026-07-25T00:01:00+00:00",
+                ),
+            )
+            message_id = int(cursor.lastrowid)
+            conn.commit()
+        finally:
+            conn.close()
+
+        with patch(
+            "hidemyemail_generator.web.fetch_account_info",
+            new=AsyncMock(),
+        ) as account_fetch:
+            response = await self.client.post(
+                "/api/icloud/mail/send",
+                json={
+                    "replyMessageId": message_id,
+                    "subject": "Re: Other account message",
+                    "body": "Reply body",
+                },
+            )
+        payload = await response.json()
+
+        self.assertEqual(response.status, 404)
+        self.assertEqual(payload["error"]["code"], "message_not_found")
+        account_fetch.assert_not_awaited()
+
+    async def test_hidden_send_success_survives_local_address_write_failure(self):
+        self.config.cookie_file.write_text(
+            "X-APPLE-WEBAUTH-USER=test; session=private",
+            encoding="utf-8",
+        )
+        with (
+            patch(
+                "hidemyemail_generator.web.fetch_account_info",
+                new=AsyncMock(return_value={"validated": True}),
+            ),
+            patch(
+                "hidemyemail_generator.web.send_hidden_icloud_message",
+                new=AsyncMock(
+                    return_value=ICloudMailDelivery(
+                        sender="hidden@icloud.com",
+                        recipient="recipient@example.com",
+                        message_id="sent-guid",
+                        reused_existing=False,
+                    )
+                ),
+            ),
+            patch(
+                "hidemyemail_generator.web._record_outbound_hidden_address",
+                side_effect=OSError("disk unavailable"),
+            ),
+        ):
+            response = await self.client.post(
+                "/api/icloud/mail/send",
+                json={
+                    "to": "recipient@example.com",
+                    "subject": "Status update",
+                    "body": "Delivery complete.",
+                },
+            )
+
+        payload = await response.json()
+        self.assertEqual(response.status, 200)
+        self.assertEqual(payload["data"]["messageId"], "sent-guid")
+        self.assertFalse(payload["data"]["addressRecorded"])
 
     async def test_hidden_address_send_requires_cookie_and_one_recipient(self):
         response = await self.client.post(
@@ -662,6 +865,7 @@ class WebApplicationTests(unittest.IsolatedAsyncioTestCase):
                 "username": "person@example.com",
                 "password": "app-password",
                 "folder": "INBOX",
+                "sentFolder": "Sent Messages",
                 "trashFolder": "Deleted Messages",
                 "useSsl": True,
             },
@@ -677,7 +881,228 @@ class WebApplicationTests(unittest.IsolatedAsyncioTestCase):
         loaded = await response.json()
         self.assertNotIn("password", loaded["data"])
         self.assertEqual(loaded["data"]["host"], "imap.example.com")
+        self.assertEqual(loaded["data"]["sentFolder"], "Sent Messages")
         self.assertEqual(loaded["data"]["trashFolder"], "Deleted Messages")
+
+    async def test_filters_sent_messages_and_returns_recipients(self):
+        await self.client.put(
+            "/api/inbox/config",
+            json={
+                "host": "imap.example.com",
+                "port": 993,
+                "username": "person@example.com",
+                "password": "app-password",
+                "folder": "INBOX",
+                "sentFolder": "Sent Messages",
+                "trashFolder": "Deleted Messages",
+                "useSsl": True,
+            },
+        )
+        active_config = load_config(str(self.config.inbox_config_file))
+        other_config = InboxConfig(
+            host=active_config.host,
+            port=active_config.port,
+            username="other@example.com",
+            password="other-password",
+            folder=active_config.folder,
+            sent_folder=active_config.sent_folder,
+            trash_folder=active_config.trash_folder,
+            use_ssl=active_config.use_ssl,
+        )
+        conn = connect_db(str(self.config.db_file))
+        try:
+            conn.executemany(
+                """
+                INSERT INTO messages(
+                    account_key, folder, uid, uid_validity, sender, recipients,
+                    subject, created_at
+                )
+                VALUES (?, ?, ?, '42', ?, ?, ?, ?)
+                """,
+                [
+                    (
+                        active_config.account_key,
+                        "INBOX",
+                        "1",
+                        "sender@example.com",
+                        "person@example.com",
+                        "Incoming",
+                        "2026-07-25T00:00:00+00:00",
+                    ),
+                    (
+                        active_config.account_key_for(active_config.sent_folder),
+                        "Sent Messages",
+                        "2",
+                        "alias@icloud.com",
+                        "recipient@example.com",
+                        "Outgoing",
+                        "2026-07-25T00:01:00+00:00",
+                    ),
+                    (
+                        other_config.account_key_for(other_config.sent_folder),
+                        "Sent Messages",
+                        "3",
+                        "other-alias@icloud.com",
+                        "other-recipient@example.com",
+                        "Other account outgoing",
+                        "2026-07-25T00:02:00+00:00",
+                    ),
+                ],
+            )
+            current_sent_id = conn.execute(
+                "SELECT id FROM messages WHERE uid = '2'"
+            ).fetchone()["id"]
+            other_sent_id = conn.execute(
+                "SELECT id FROM messages WHERE uid = '3'"
+            ).fetchone()["id"]
+            conn.commit()
+        finally:
+            conn.close()
+
+        response = await self.client.get("/api/messages", params={"box": "sent"})
+        payload = await response.json()
+
+        self.assertEqual(response.status, 200)
+        self.assertEqual(payload["data"]["box"], "sent")
+        self.assertEqual(payload["data"]["folder"], "Sent Messages")
+        self.assertEqual(payload["data"]["total"], 1)
+        self.assertEqual(payload["data"]["items"][0]["subject"], "Outgoing")
+        self.assertEqual(
+            payload["data"]["items"][0]["recipients"],
+            "recipient@example.com",
+        )
+
+        response = await self.client.get("/api/messages", params={"box": "all"})
+        all_messages = await response.json()
+        self.assertEqual(all_messages["data"]["total"], 2)
+
+        response = await self.client.get(f"/api/messages/{current_sent_id}")
+        self.assertEqual(response.status, 200)
+        response = await self.client.get(f"/api/messages/{other_sent_id}")
+        payload = await response.json()
+        self.assertEqual(response.status, 404)
+        self.assertEqual(payload["error"]["code"], "message_not_found")
+
+    async def test_manual_sync_updates_inbox_and_sent_mailboxes(self):
+        await self.client.put(
+            "/api/inbox/config",
+            json={
+                "host": "imap.example.com",
+                "port": 993,
+                "username": "person@example.com",
+                "password": "app-password",
+                "folder": "INBOX",
+                "sentFolder": "Sent Messages",
+                "trashFolder": "Deleted Messages",
+                "useSsl": True,
+            },
+        )
+
+        def fake_sync(config, _db_file, _limit):
+            return [{"folder": config.folder}]
+
+        with patch(
+            "hidemyemail_generator.web.sync_inbox",
+            side_effect=fake_sync,
+        ) as synchronizer:
+            response = await self.client.post("/api/inbox/sync", json={"limit": 100})
+        payload = await response.json()
+
+        self.assertEqual(response.status, 200)
+        self.assertEqual(payload["data"]["inserted"], 2)
+        self.assertEqual(payload["data"]["inboxInserted"], 1)
+        self.assertEqual(payload["data"]["sentInserted"], 1)
+        self.assertIsNone(payload["data"]["sentError"])
+        self.assertEqual(
+            [call.args[0].folder for call in synchronizer.call_args_list],
+            ["INBOX", "Sent Messages"],
+        )
+
+    async def test_manual_sync_skips_disabled_sent_mailbox(self):
+        response = await self.client.put(
+            "/api/inbox/config",
+            json={
+                "host": "imap.example.com",
+                "port": 993,
+                "username": "person@example.com",
+                "password": "app-password",
+                "folder": "INBOX",
+                "sentFolder": "",
+                "trashFolder": "Trash",
+                "useSsl": True,
+            },
+        )
+        saved = await response.json()
+        self.assertEqual(response.status, 200)
+        self.assertEqual(saved["data"]["sentFolder"], "")
+
+        with patch(
+            "hidemyemail_generator.web.sync_inbox",
+            return_value=[{"folder": "INBOX"}],
+        ) as synchronizer:
+            response = await self.client.post("/api/inbox/sync", json={"limit": 100})
+        payload = await response.json()
+
+        self.assertEqual(response.status, 200)
+        self.assertEqual(payload["data"]["inboxInserted"], 1)
+        self.assertEqual(payload["data"]["sentInserted"], 0)
+        synchronizer.assert_called_once()
+
+        response = await self.client.get("/api/messages", params={"box": "sent"})
+        payload = await response.json()
+        self.assertEqual(response.status, 409)
+        self.assertEqual(payload["error"]["code"], "sent_mailbox_disabled")
+
+    async def test_manual_sync_reports_sent_failure_without_losing_inbox_result(self):
+        await self.client.put(
+            "/api/inbox/config",
+            json={
+                "host": "imap.example.com",
+                "port": 993,
+                "username": "person@example.com",
+                "password": "app-password",
+                "folder": "INBOX",
+                "sentFolder": "Sent Messages",
+                "trashFolder": "Trash",
+                "useSsl": True,
+            },
+        )
+
+        def fake_sync(config, _db_file, _limit):
+            if config.folder == "Sent Messages":
+                raise RuntimeError("sent-private-app-password unavailable")
+            return [{"folder": config.folder}]
+
+        with patch(
+            "hidemyemail_generator.web.sync_inbox",
+            side_effect=fake_sync,
+        ):
+            response = await self.client.post("/api/inbox/sync", json={"limit": 100})
+        payload = await response.json()
+
+        self.assertEqual(response.status, 200)
+        self.assertEqual(payload["data"]["inboxInserted"], 1)
+        self.assertEqual(payload["data"]["sentInserted"], 0)
+        self.assertIn("unavailable", payload["data"]["sentError"])
+
+    async def test_rejects_same_inbox_and_sent_folder(self):
+        response = await self.client.put(
+            "/api/inbox/config",
+            json={
+                "host": "imap.example.com",
+                "port": 993,
+                "username": "person@example.com",
+                "password": "app-password",
+                "folder": "INBOX",
+                "sentFolder": "inbox",
+                "trashFolder": "Trash",
+                "useSsl": True,
+            },
+        )
+        payload = await response.json()
+
+        self.assertEqual(response.status, 400)
+        self.assertEqual(payload["error"]["code"], "invalid_field")
 
     async def test_moves_message_to_trash_through_api(self):
         await self.client.put(
@@ -1700,6 +2125,12 @@ class WebApplicationTests(unittest.IsolatedAsyncioTestCase):
         response = await self.client.get("/api/exports/addresses.csv")
         self.assertEqual(response.status, 200)
         self.assertIn("text/csv", response.headers["Content-Type"])
+
+        response = await self.client.get("/api/exports/messages.csv")
+        self.assertEqual(response.status, 200)
+        csv_text = await response.text()
+        self.assertIn("folder", csv_text)
+        self.assertIn("recipients", csv_text)
 
         response = await self.client.get("/api/exports/secrets.txt")
         self.assertEqual(response.status, 404)

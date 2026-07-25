@@ -6,6 +6,7 @@ import re
 import select
 import threading
 import time
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable
 
@@ -41,6 +42,13 @@ class ImapIdleUnsupportedError(RuntimeError):
 
 class InboxPushSyncError(RuntimeError):
     pass
+
+
+@dataclass(frozen=True)
+class MailboxSyncResult:
+    inbox: list[dict]
+    sent: list[dict]
+    sent_error: str | None = None
 
 
 def _close_mailbox(mailbox: imaplib.IMAP4 | None) -> None:
@@ -239,6 +247,61 @@ class InboxPushService:
             except Exception as exc:
                 raise InboxPushSyncError(self._safe_error(exc, config)) from None
 
+    def sync_mailboxes_configured(
+        self,
+        limit: int,
+        *,
+        reason: str,
+    ) -> MailboxSyncResult:
+        with self._sync_lock:
+            config: InboxConfig | None = None
+            try:
+                generation = self._current_generation()
+                config = self._config_loader(self.config_file)
+                inbox = self._sync_folder_locked(
+                    config,
+                    limit,
+                    drain=False,
+                    generation=generation,
+                )
+                sent: list[dict] = []
+                sent_error = None
+                if (
+                    config.sent_folder
+                    and config.sent_folder.casefold() != config.folder.casefold()
+                ):
+                    sent_config = config.for_folder(config.sent_folder)
+                    try:
+                        sent = self._sync_folder_locked(
+                            sent_config,
+                            limit,
+                            drain=False,
+                            generation=generation,
+                        )
+                    except InboxSyncCancelledError:
+                        raise
+                    except Exception as exc:
+                        self._raise_if_cancelled(generation)
+                        sent_error = self._safe_error(exc, sent_config)
+                event: dict[str, object] = {
+                    "type": "inbox_updated",
+                    "reason": reason,
+                    "inserted": len(inbox) + len(sent),
+                    "inboxInserted": len(inbox),
+                    "sentInserted": len(sent),
+                    "at": utc_now(),
+                }
+                if sent_error:
+                    event["sentError"] = sent_error
+                self._publish(event)
+                return MailboxSyncResult(
+                    inbox=inbox,
+                    sent=sent,
+                    sent_error=sent_error,
+                )
+            except Exception as exc:
+                raise InboxPushSyncError(self._safe_error(exc, config)) from None
+
     def sync_once(
         self,
         config: InboxConfig,
@@ -269,6 +332,30 @@ class InboxPushService:
         drain: bool,
         generation: int,
     ) -> list[dict]:
+        inserted = self._sync_folder_locked(
+            config,
+            limit,
+            drain=drain,
+            generation=generation,
+        )
+        self._publish(
+            {
+                "type": "inbox_updated",
+                "reason": reason,
+                "inserted": len(inserted),
+                "at": utc_now(),
+            }
+        )
+        return inserted
+
+    def _sync_folder_locked(
+        self,
+        config: InboxConfig,
+        limit: int,
+        *,
+        drain: bool,
+        generation: int,
+    ) -> list[dict]:
         inserted: list[dict] = []
         batches = MAX_DRAIN_BATCHES if drain else 1
         for _ in range(batches):
@@ -284,14 +371,6 @@ class InboxPushService:
             if not drain or len(batch) < limit:
                 break
         self._raise_if_cancelled(generation)
-        self._publish(
-            {
-                "type": "inbox_updated",
-                "reason": reason,
-                "inserted": len(inserted),
-                "at": utc_now(),
-            }
-        )
         return inserted
 
     def _current_generation(self) -> int:
