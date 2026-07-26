@@ -7,10 +7,10 @@
     <meta name="color-scheme" content="light dark">
     <meta name="theme-color" content="#f4f6f8">
     <title>IC-VeilMail | 本地控制台</title>
-    <link rel="icon" href="/assets/favicon.svg?v=2.0.0-31" type="image/svg+xml">
-    <link rel="stylesheet" href="/assets/app.css?v=2.0.0-31">
+    <link rel="icon" href="/assets/favicon.svg?v=2.0.0-32" type="image/svg+xml">
+    <link rel="stylesheet" href="/assets/app.css?v=2.0.0-32">
     <script src="/assets/vendor/lucide.min.js" defer></script>
-    <script src="/assets/app.js?v=2.0.0-31" defer></script>
+    <script src="/assets/app.js?v=2.0.0-32" defer></script>
   </head>
   <body>
     <a class="skip-link" href="#main-content">跳到主要内容</a>
@@ -256,6 +256,7 @@
                 <div class="segmented-control mailbox-filter" aria-label="邮箱文件夹">
                   <button type="button" data-mailbox="inbox" aria-pressed="true">收件箱</button>
                   <button type="button" data-mailbox="sent" aria-pressed="false" title="在设置中填写已发送文件夹后启用" disabled>已发送</button>
+                  <button type="button" data-mailbox="junk" aria-pressed="false" title="在设置中填写垃圾邮件文件夹后启用" disabled>垃圾邮件</button>
                 </div>
                 <div class="segmented-control message-filter" aria-label="邮件筛选">
                   <button type="button" data-message-filter="all" aria-pressed="true">全部</button>
@@ -430,6 +431,12 @@
                       <span>已发送文件夹</span>
                       <input id="imap-sent-folder" name="sentFolder" type="text" maxlength="255" placeholder="可选，例如 Sent Messages">
                     </label>
+                    <label class="field field-grow" for="imap-junk-folder">
+                      <span>垃圾邮件文件夹</span>
+                      <input id="imap-junk-folder" name="junkFolder" type="text" maxlength="255" placeholder="可选，例如 Junk">
+                    </label>
+                  </div>
+                  <div class="form-row form-span-all">
                     <label class="field field-grow" for="imap-trash-folder">
                       <span>废纸篓文件夹</span>
                       <input id="imap-trash-folder" name="trashFolder" type="text" maxlength="255" value="Deleted Messages" required>

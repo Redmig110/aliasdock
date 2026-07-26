@@ -35,6 +35,7 @@ class InboxConfigTests(unittest.TestCase):
             port=993,
             username="person@icloud.com",
             password="app-password",
+            junk_folder="Junk",
         )
 
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -46,6 +47,7 @@ class InboxConfigTests(unittest.TestCase):
         self.assertEqual(loaded, config)
         self.assertEqual(loaded.trash_folder, "Deleted Messages")
         self.assertEqual(loaded.sent_folder, "Sent Messages")
+        self.assertEqual(loaded.junk_folder, "Junk")
         if os.name == "nt":
             self.assertNotIn("app-password", raw)
 
@@ -66,6 +68,7 @@ class InboxConfigTests(unittest.TestCase):
             loaded = load_config(str(path))
 
         self.assertEqual(loaded.sent_folder, "Sent Messages")
+        self.assertEqual(loaded.junk_folder, "Junk")
 
     def test_old_non_icloud_config_disables_sent_folder(self):
         data = {
@@ -84,6 +87,32 @@ class InboxConfigTests(unittest.TestCase):
             loaded = load_config(str(path))
 
         self.assertEqual(loaded.sent_folder, "")
+        self.assertEqual(loaded.junk_folder, "")
+
+    def test_old_icloud_config_disables_migrated_junk_on_role_collision(self):
+        base = {
+            "host": "imap.mail.me.com",
+            "port": 993,
+            "username": "person@icloud.com",
+            "password": "app-password",
+            "folder": "INBOX",
+            "sent_folder": "Sent Messages",
+            "trash_folder": "Deleted Messages",
+            "use_ssl": True,
+        }
+        collisions = {
+            "inbox": {"folder": "Junk"},
+            "sent": {"sent_folder": "junk"},
+            "trash": {"trash_folder": "JUNK"},
+        }
+        for label, override in collisions.items():
+            with self.subTest(role=label), tempfile.TemporaryDirectory() as tmpdir:
+                path = Path(tmpdir) / "inbox_config.json"
+                path.write_text(json.dumps(base | override), encoding="utf-8")
+
+                loaded = load_config(str(path))
+
+                self.assertEqual(loaded.junk_folder, "")
 
     def test_rejects_same_inbox_and_sent_folder_in_saved_config(self):
         data = {
@@ -103,6 +132,28 @@ class InboxConfigTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "must be different"):
                 load_config(str(path))
 
+    def test_rejects_junk_folder_matching_another_mailbox_role(self):
+        base = {
+            "host": "imap.example.com",
+            "port": 993,
+            "username": "person@example.com",
+            "password": "app-password",
+            "folder": "INBOX",
+            "sent_folder": "Sent Messages",
+            "trash_folder": "Trash",
+            "use_ssl": True,
+        }
+        for conflicting_folder in ("inbox", "sent messages", "trash"):
+            with self.subTest(folder=conflicting_folder), tempfile.TemporaryDirectory() as tmpdir:
+                path = Path(tmpdir) / "inbox_config.json"
+                path.write_text(
+                    json.dumps(base | {"junk_folder": conflicting_folder}),
+                    encoding="utf-8",
+                )
+
+                with self.assertRaisesRegex(ValueError, "junk folder must be different"):
+                    load_config(str(path))
+
     def test_rejects_invalid_saved_inbox_field_types(self):
         base = {
             "host": "imap.example.com",
@@ -116,6 +167,7 @@ class InboxConfigTests(unittest.TestCase):
         cases = {
             "numeric username": {"username": 7},
             "list folder": {"folder": ["INBOX"]},
+            "list junk folder": {"junk_folder": ["Junk"]},
             "string ssl": {"use_ssl": "false"},
             "string port": {"port": "993"},
         }

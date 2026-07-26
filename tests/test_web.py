@@ -111,6 +111,7 @@ class WebApplicationTests(unittest.IsolatedAsyncioTestCase):
         *,
         username: str = "person@example.com",
         sent_folder: str = "Sent Messages",
+        junk_folder: str = "Junk",
     ) -> InboxConfig:
         config = InboxConfig(
             host="imap.example.com",
@@ -119,6 +120,7 @@ class WebApplicationTests(unittest.IsolatedAsyncioTestCase):
             password="app-password",
             folder="INBOX",
             sent_folder=sent_folder,
+            junk_folder=junk_folder,
             trash_folder="Trash",
             use_ssl=True,
         )
@@ -137,7 +139,7 @@ class WebApplicationTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("<strong>IC-VeilMail</strong>", page)
         self.assertIn('data-lucide="cloud"', page)
         self.assertNotIn('data-lucide="shield-check"', page)
-        self.assertIn('/assets/favicon.svg?v=2.0.0-31', page)
+        self.assertIn('/assets/favicon.svg?v=2.0.0-32', page)
         self.assertIn('id="smtp-config-form"', page)
         self.assertIn('id="compose-dialog"', page)
         self.assertIn('id="compose-rich-body"', page)
@@ -156,13 +158,15 @@ class WebApplicationTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("0 / 10 个 · 正文图片 0 · 0 B / 14 MB", page)
         self.assertIn('id="imap-trash-folder"', page)
         self.assertIn('id="imap-sent-folder"', page)
+        self.assertIn('id="imap-junk-folder"', page)
         self.assertNotIn('value="Sent Messages" required', page)
         self.assertIn('data-mailbox="inbox"', page)
         self.assertIn('data-mailbox="sent"', page)
+        self.assertIn('data-mailbox="junk"', page)
         self.assertIn('id="message-resolution-dialog"', page)
         self.assertIn('id="message-detail-dialog"', page)
-        self.assertIn('/assets/app.css?v=2.0.0-31', page)
-        self.assertIn('/assets/app.js?v=2.0.0-31', page)
+        self.assertIn('/assets/app.css?v=2.0.0-32', page)
+        self.assertIn('/assets/app.js?v=2.0.0-32', page)
         self.assertIn('id="message-search"', page)
         self.assertIn('aria-label="搜索邮件"', page)
         self.assertIn('id="select-all-messages"', page)
@@ -882,6 +886,7 @@ class WebApplicationTests(unittest.IsolatedAsyncioTestCase):
                 "password": "app-password",
                 "folder": "INBOX",
                 "sentFolder": "Sent Messages",
+                "junkFolder": "Junk",
                 "trashFolder": "Deleted Messages",
                 "useSsl": True,
             },
@@ -898,6 +903,7 @@ class WebApplicationTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("password", loaded["data"])
         self.assertEqual(loaded["data"]["host"], "imap.example.com")
         self.assertEqual(loaded["data"]["sentFolder"], "Sent Messages")
+        self.assertEqual(loaded["data"]["junkFolder"], "Junk")
         self.assertEqual(loaded["data"]["trashFolder"], "Deleted Messages")
 
     async def test_filters_sent_messages_and_returns_recipients(self):
@@ -910,6 +916,7 @@ class WebApplicationTests(unittest.IsolatedAsyncioTestCase):
                 "password": "app-password",
                 "folder": "INBOX",
                 "sentFolder": "Sent Messages",
+                "junkFolder": "Junk",
                 "trashFolder": "Deleted Messages",
                 "useSsl": True,
             },
@@ -922,6 +929,7 @@ class WebApplicationTests(unittest.IsolatedAsyncioTestCase):
             password="other-password",
             folder=active_config.folder,
             sent_folder=active_config.sent_folder,
+            junk_folder=active_config.junk_folder,
             trash_folder=active_config.trash_folder,
             use_ssl=active_config.use_ssl,
         )
@@ -963,6 +971,24 @@ class WebApplicationTests(unittest.IsolatedAsyncioTestCase):
                         "Other account outgoing",
                         "2026-07-25T00:02:00+00:00",
                     ),
+                    (
+                        active_config.account_key_for(active_config.junk_folder),
+                        "Junk",
+                        "4",
+                        "spam@example.com",
+                        "person@example.com",
+                        "Active account junk",
+                        "2026-07-25T00:03:00+00:00",
+                    ),
+                    (
+                        other_config.account_key_for(other_config.junk_folder),
+                        "Junk",
+                        "5",
+                        "other-spam@example.com",
+                        "other@example.com",
+                        "Other account junk",
+                        "2026-07-25T00:04:00+00:00",
+                    ),
                 ],
             )
             current_sent_id = conn.execute(
@@ -970,6 +996,12 @@ class WebApplicationTests(unittest.IsolatedAsyncioTestCase):
             ).fetchone()["id"]
             other_sent_id = conn.execute(
                 "SELECT id FROM messages WHERE uid = '3'"
+            ).fetchone()["id"]
+            current_junk_id = conn.execute(
+                "SELECT id FROM messages WHERE uid = '4'"
+            ).fetchone()["id"]
+            other_junk_id = conn.execute(
+                "SELECT id FROM messages WHERE uid = '5'"
             ).fetchone()["id"]
             conn.commit()
         finally:
@@ -988,13 +1020,27 @@ class WebApplicationTests(unittest.IsolatedAsyncioTestCase):
             "recipient@example.com",
         )
 
+        response = await self.client.get("/api/messages", params={"box": "junk"})
+        payload = await response.json()
+        self.assertEqual(response.status, 200)
+        self.assertEqual(payload["data"]["box"], "junk")
+        self.assertEqual(payload["data"]["folder"], "Junk")
+        self.assertEqual(payload["data"]["total"], 1)
+        self.assertEqual(payload["data"]["items"][0]["subject"], "Active account junk")
+
         response = await self.client.get("/api/messages", params={"box": "all"})
         all_messages = await response.json()
-        self.assertEqual(all_messages["data"]["total"], 2)
+        self.assertEqual(all_messages["data"]["total"], 3)
 
         response = await self.client.get(f"/api/messages/{current_sent_id}")
         self.assertEqual(response.status, 200)
         response = await self.client.get(f"/api/messages/{other_sent_id}")
+        payload = await response.json()
+        self.assertEqual(response.status, 404)
+        self.assertEqual(payload["error"]["code"], "message_not_found")
+        response = await self.client.get(f"/api/messages/{current_junk_id}")
+        self.assertEqual(response.status, 200)
+        response = await self.client.get(f"/api/messages/{other_junk_id}")
         payload = await response.json()
         self.assertEqual(response.status, 404)
         self.assertEqual(payload["error"]["code"], "message_not_found")
@@ -1079,7 +1125,7 @@ class WebApplicationTests(unittest.IsolatedAsyncioTestCase):
             "recipient@example.com",
         )
 
-    async def test_manual_sync_updates_inbox_and_sent_mailboxes(self):
+    async def test_manual_sync_updates_all_configured_mailboxes(self):
         await self.client.put(
             "/api/inbox/config",
             json={
@@ -1089,6 +1135,7 @@ class WebApplicationTests(unittest.IsolatedAsyncioTestCase):
                 "password": "app-password",
                 "folder": "INBOX",
                 "sentFolder": "Sent Messages",
+                "junkFolder": "Junk",
                 "trashFolder": "Deleted Messages",
                 "useSsl": True,
             },
@@ -1105,13 +1152,15 @@ class WebApplicationTests(unittest.IsolatedAsyncioTestCase):
         payload = await response.json()
 
         self.assertEqual(response.status, 200)
-        self.assertEqual(payload["data"]["inserted"], 2)
+        self.assertEqual(payload["data"]["inserted"], 3)
         self.assertEqual(payload["data"]["inboxInserted"], 1)
         self.assertEqual(payload["data"]["sentInserted"], 1)
+        self.assertEqual(payload["data"]["junkInserted"], 1)
         self.assertIsNone(payload["data"]["sentError"])
+        self.assertIsNone(payload["data"]["junkError"])
         self.assertEqual(
             [call.args[0].folder for call in synchronizer.call_args_list],
-            ["INBOX", "Sent Messages"],
+            ["INBOX", "Sent Messages", "Junk"],
         )
 
     async def test_manual_sync_skips_disabled_sent_mailbox(self):
@@ -1124,6 +1173,7 @@ class WebApplicationTests(unittest.IsolatedAsyncioTestCase):
                 "password": "app-password",
                 "folder": "INBOX",
                 "sentFolder": "",
+                "junkFolder": "",
                 "trashFolder": "Trash",
                 "useSsl": True,
             },
@@ -1131,6 +1181,7 @@ class WebApplicationTests(unittest.IsolatedAsyncioTestCase):
         saved = await response.json()
         self.assertEqual(response.status, 200)
         self.assertEqual(saved["data"]["sentFolder"], "")
+        self.assertEqual(saved["data"]["junkFolder"], "")
 
         with patch(
             "hidemyemail_generator.web.sync_inbox",
@@ -1142,12 +1193,18 @@ class WebApplicationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(response.status, 200)
         self.assertEqual(payload["data"]["inboxInserted"], 1)
         self.assertEqual(payload["data"]["sentInserted"], 0)
+        self.assertEqual(payload["data"]["junkInserted"], 0)
         synchronizer.assert_called_once()
 
         response = await self.client.get("/api/messages", params={"box": "sent"})
         payload = await response.json()
         self.assertEqual(response.status, 409)
         self.assertEqual(payload["error"]["code"], "sent_mailbox_disabled")
+
+        response = await self.client.get("/api/messages", params={"box": "junk"})
+        payload = await response.json()
+        self.assertEqual(response.status, 409)
+        self.assertEqual(payload["error"]["code"], "junk_mailbox_disabled")
 
     async def test_manual_sync_reports_sent_failure_without_losing_inbox_result(self):
         await self.client.put(
@@ -1159,6 +1216,7 @@ class WebApplicationTests(unittest.IsolatedAsyncioTestCase):
                 "password": "app-password",
                 "folder": "INBOX",
                 "sentFolder": "Sent Messages",
+                "junkFolder": "Junk",
                 "trashFolder": "Trash",
                 "useSsl": True,
             },
@@ -1179,7 +1237,9 @@ class WebApplicationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(response.status, 200)
         self.assertEqual(payload["data"]["inboxInserted"], 1)
         self.assertEqual(payload["data"]["sentInserted"], 0)
+        self.assertEqual(payload["data"]["junkInserted"], 1)
         self.assertIn("unavailable", payload["data"]["sentError"])
+        self.assertIsNone(payload["data"]["junkError"])
 
     async def test_rejects_same_inbox_and_sent_folder(self):
         response = await self.client.put(
@@ -1191,6 +1251,26 @@ class WebApplicationTests(unittest.IsolatedAsyncioTestCase):
                 "password": "app-password",
                 "folder": "INBOX",
                 "sentFolder": "inbox",
+                "trashFolder": "Trash",
+                "useSsl": True,
+            },
+        )
+        payload = await response.json()
+
+        self.assertEqual(response.status, 400)
+        self.assertEqual(payload["error"]["code"], "invalid_field")
+
+    async def test_rejects_junk_folder_matching_another_mailbox_role(self):
+        response = await self.client.put(
+            "/api/inbox/config",
+            json={
+                "host": "imap.example.com",
+                "port": 993,
+                "username": "person@example.com",
+                "password": "app-password",
+                "folder": "INBOX",
+                "sentFolder": "Sent Messages",
+                "junkFolder": "trash",
                 "trashFolder": "Trash",
                 "useSsl": True,
             },
@@ -1302,8 +1382,52 @@ class WebApplicationTests(unittest.IsolatedAsyncioTestCase):
             destination_folder="Old Trash",
             operation_updated_at="2026-07-25T00:00:00+00:00",
             db_file=str(self.config.db_file),
+            allowed_account_keys=ANY,
         )
         deleter.assert_called_once()
+
+    async def test_delete_and_resolution_reject_unconfigured_mailbox_scope(self):
+        active_config = self._save_inbox_config()
+        conn = connect_db(str(self.config.db_file))
+        try:
+            cursor = conn.execute(
+                """
+                INSERT INTO messages(
+                    account_key, folder, uid, uid_validity, sender, subject,
+                    created_at
+                )
+                VALUES (?, 'Archive', '91', '42', 'sender@example.com',
+                        'Archived message', '2026-07-25T00:00:00+00:00')
+                """,
+                (active_config.account_key_for("Archive"),),
+            )
+            message_id = cursor.lastrowid
+            conn.commit()
+        finally:
+            conn.close()
+
+        with patch("hidemyemail_generator.inbox.imaplib.IMAP4_SSL") as connector:
+            response = await self.client.delete(
+                "/api/messages",
+                json={"id": message_id, "action": "permanent"},
+            )
+        payload = await response.json()
+        self.assertEqual(response.status, 404)
+        self.assertEqual(payload["error"]["code"], "message_not_found")
+        connector.assert_not_called()
+
+        response = await self.client.post(
+            "/api/messages/resolve",
+            json={
+                "id": message_id,
+                "resolution": "copied",
+                "destinationFolder": "Deleted Messages",
+                "operationUpdatedAt": "2026-07-25T00:00:00+00:00",
+            },
+        )
+        payload = await response.json()
+        self.assertEqual(response.status, 404)
+        self.assertEqual(payload["error"]["code"], "message_not_found")
 
     async def test_reports_unknown_copy_result_without_retrying_through_api(self):
         await self.client.put(

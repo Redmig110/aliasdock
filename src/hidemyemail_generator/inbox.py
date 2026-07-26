@@ -29,6 +29,7 @@ DEFAULT_INBOX_CONFIG_FILE = "inbox_config.json"
 DEFAULT_EXPORT_DIR = "exports"
 DEFAULT_FOLDER = "INBOX"
 DEFAULT_SENT_FOLDER = "Sent Messages"
+DEFAULT_JUNK_FOLDER = "Junk"
 DEFAULT_TRASH_FOLDER = "Deleted Messages"
 DEFAULT_IMAP_TIMEOUT_SECONDS = 30
 IMAP_UINT32_MAX = 4_294_967_295
@@ -69,6 +70,7 @@ class InboxConfig:
     trash_folder: str = DEFAULT_TRASH_FOLDER
     use_ssl: bool = True
     sent_folder: str = DEFAULT_SENT_FOLDER
+    junk_folder: str = ""
 
     def __post_init__(self) -> None:
         text_fields = {
@@ -83,12 +85,15 @@ class InboxConfig:
                 raise ValueError(f"{label} is required")
             if len(value) > maximum or any(char in value for char in "\r\n\x00"):
                 raise ValueError(f"{label} is invalid")
-        if not isinstance(self.sent_folder, str):
-            raise ValueError("IMAP sent folder is invalid")
-        if len(self.sent_folder) > 255 or any(
-            char in self.sent_folder for char in "\r\n\x00"
-        ):
-            raise ValueError("IMAP sent folder is invalid")
+        optional_folders = {
+            "IMAP sent folder": self.sent_folder,
+            "IMAP junk folder": self.junk_folder,
+        }
+        for label, value in optional_folders.items():
+            if not isinstance(value, str):
+                raise ValueError(f"{label} is invalid")
+            if len(value) > 255 or any(char in value for char in "\r\n\x00"):
+                raise ValueError(f"{label} is invalid")
         if type(self.port) is not int or not 1 <= self.port <= 65535:
             raise ValueError("IMAP port must be between 1 and 65535")
         if type(self.use_ssl) is not bool:
@@ -122,6 +127,7 @@ class InboxConfig:
             folder=folder,
             trash_folder=self.trash_folder,
             sent_folder=self.sent_folder,
+            junk_folder=self.junk_folder,
             use_ssl=self.use_ssl,
         )
 
@@ -300,6 +306,19 @@ def load_config(config_file: str = DEFAULT_INBOX_CONFIG_FILE) -> InboxConfig:
         raise ValueError("The saved IMAP password must be text")
     host = data["host"]
     sent_folder = data.get("sent_folder", default_sent_folder_for_host(host))
+    junk_folder = data.get("junk_folder", default_junk_folder_for_host(host))
+    if "junk_folder" not in data and junk_folder:
+        existing_roles = (
+            data.get("folder", DEFAULT_FOLDER),
+            sent_folder,
+            data.get("trash_folder", DEFAULT_TRASH_FOLDER),
+        )
+        if any(
+            isinstance(role, str)
+            and junk_folder.casefold() == role.casefold()
+            for role in existing_roles
+        ):
+            junk_folder = ""
     config = InboxConfig(
         host=host,
         port=port,
@@ -308,6 +327,7 @@ def load_config(config_file: str = DEFAULT_INBOX_CONFIG_FILE) -> InboxConfig:
         folder=data.get("folder", DEFAULT_FOLDER),
         trash_folder=data.get("trash_folder", DEFAULT_TRASH_FOLDER),
         sent_folder=sent_folder,
+        junk_folder=junk_folder,
         use_ssl=use_ssl,
     )
     _validate_mailbox_roles(config)
@@ -320,12 +340,26 @@ def default_sent_folder_for_host(host: str) -> str:
     return ""
 
 
+def default_junk_folder_for_host(host: str) -> str:
+    if isinstance(host, str) and host.strip().casefold() == "imap.mail.me.com":
+        return DEFAULT_JUNK_FOLDER
+    return ""
+
+
 def _validate_mailbox_roles(config: InboxConfig) -> None:
     if (
         config.sent_folder
         and config.sent_folder.casefold() == config.folder.casefold()
     ):
         raise ValueError("IMAP inbox and sent folders must be different")
+    if config.junk_folder and any(
+        config.junk_folder.casefold() == folder.casefold()
+        for folder in (config.folder, config.sent_folder, config.trash_folder)
+        if folder
+    ):
+        raise ValueError(
+            "IMAP junk folder must be different from inbox, sent, and trash folders"
+        )
 
 
 def save_config(
@@ -340,6 +374,7 @@ def save_config(
         "folder": config.folder,
         "trash_folder": config.trash_folder,
         "sent_folder": config.sent_folder,
+        "junk_folder": config.junk_folder,
         "use_ssl": config.use_ssl,
     }
     write_private_json(config_file, data)
@@ -1191,6 +1226,7 @@ def _claim_message_operation(
     message_id: int,
     action: str,
     owner_token: str,
+    allowed_account_keys: frozenset[str] | None = None,
 ) -> tuple[dict, dict]:
     now = time.time()
     try:
@@ -1204,6 +1240,11 @@ def _claim_message_operation(
             (message_id,),
         ).fetchone()
         if row is None:
+            raise MessageNotFoundError("Message was not found")
+        if (
+            allowed_account_keys is not None
+            and row["account_key"] not in allowed_account_keys
+        ):
             raise MessageNotFoundError("Message was not found")
         if row["account_key"] != config.account_key_for(row["folder"]):
             raise StaleMessageReferenceError(
@@ -1409,6 +1450,7 @@ def resolve_message_operation(
     destination_folder: str,
     operation_updated_at: str,
     db_file: str = DEFAULT_DB_FILE,
+    allowed_account_keys: Iterable[str] | None = None,
 ) -> None:
     if resolution not in MESSAGE_OPERATION_RESOLUTIONS:
         raise ValueError(f"Unsupported message operation resolution: {resolution}")
@@ -1425,6 +1467,11 @@ def resolve_message_operation(
             (message_id,),
         ).fetchone()
         if message is None:
+            raise MessageNotFoundError("Message was not found")
+        if (
+            allowed_account_keys is not None
+            and message["account_key"] not in frozenset(allowed_account_keys)
+        ):
             raise MessageNotFoundError("Message was not found")
         if message["account_key"] != config.account_key_for(message["folder"]):
             raise StaleMessageReferenceError(
@@ -1487,6 +1534,7 @@ def delete_message(
     action: str,
     db_file: str = DEFAULT_DB_FILE,
     timeout: int = DEFAULT_IMAP_TIMEOUT_SECONDS,
+    allowed_account_keys: Iterable[str] | None = None,
 ) -> MessageDeletion:
     if action not in MESSAGE_DELETE_ACTIONS:
         raise ValueError(f"Unsupported message deletion action: {action}")
@@ -1497,7 +1545,14 @@ def delete_message(
     operation_owned = False
     try:
         message, operation = _claim_message_operation(
-            conn, config, message_id, action, owner_token
+            conn,
+            config,
+            message_id,
+            action,
+            owner_token,
+            None
+            if allowed_account_keys is None
+            else frozenset(allowed_account_keys),
         )
         operation_owned = True
         state = operation["state"]

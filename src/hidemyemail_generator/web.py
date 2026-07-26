@@ -27,6 +27,7 @@ from hidemyemail_generator.icloud_mail import (
 from hidemyemail_generator.inbox import (
     ADDRESS_STATES,
     DEFAULT_FOLDER,
+    DEFAULT_JUNK_FOLDER,
     DEFAULT_SENT_FOLDER,
     MESSAGE_DELETE_ACTIONS,
     MESSAGE_OPERATION_RESOLUTIONS,
@@ -39,6 +40,7 @@ from hidemyemail_generator.inbox import (
     MessageOperationUnknownError,
     StaleMessageReferenceError,
     connect_db,
+    default_junk_folder_for_host,
     default_sent_folder_for_host,
     delete_message,
     delete_address,
@@ -396,6 +398,7 @@ def _inbox_config_summary(config: WebConfig) -> dict[str, Any]:
         "account": mask_account(inbox_config.username),
         "folder": inbox_config.folder,
         "sentFolder": inbox_config.sent_folder,
+        "junkFolder": inbox_config.junk_folder,
         "trashFolder": inbox_config.trash_folder,
         "useSsl": inbox_config.use_ssl,
     }
@@ -756,6 +759,8 @@ def _configured_mailbox_scope(
         fallback_folder = DEFAULT_FOLDER
     elif box == "sent":
         fallback_folder = DEFAULT_SENT_FOLDER
+    elif box == "junk":
+        fallback_folder = DEFAULT_JUNK_FOLDER
     try:
         inbox_config = load_config(str(config.inbox_config_file))
     except (FileNotFoundError, OSError, KeyError, TypeError, UnicodeError, ValueError):
@@ -766,13 +771,26 @@ def _configured_mailbox_scope(
         if inbox_config.sent_folder
         else None
     )
+    junk_key = (
+        inbox_config.account_key_for(inbox_config.junk_folder)
+        if inbox_config.junk_folder
+        else None
+    )
     if box == "inbox":
         return inbox_config.folder, (inbox_key,)
     if box == "sent":
         if not inbox_config.sent_folder:
             return None, ()
         return inbox_config.sent_folder, (sent_key,)
-    keys = (inbox_key,) if sent_key is None else (inbox_key, sent_key)
+    if box == "junk":
+        if not inbox_config.junk_folder:
+            return None, ()
+        return inbox_config.junk_folder, (junk_key,)
+    keys = tuple(
+        account_key
+        for account_key in (inbox_key, sent_key, junk_key)
+        if account_key is not None
+    )
     return None, keys
 
 
@@ -814,7 +832,7 @@ def _read_messages(
 async def handle_messages(request: web.Request) -> web.Response:
     only_codes = request.query.get("codes", "false").lower() in {"1", "true", "yes"}
     box = str(request.query.get("box") or ("inbox" if only_codes else "all")).lower()
-    if box not in {"all", "inbox", "sent"}:
+    if box not in {"all", "inbox", "sent", "junk"}:
         raise ApiError(400, "Unsupported mailbox", "invalid_mailbox")
     query = str(request.query.get("q") or "").strip()
     if len(query) > 200:
@@ -833,6 +851,12 @@ async def handle_messages(request: web.Request) -> web.Response:
             409,
             "Configure an IMAP sent folder before opening Sent",
             "sent_mailbox_disabled",
+        )
+    if box == "junk" and account_keys == ():
+        raise ApiError(
+            409,
+            "Configure an IMAP junk folder before opening Junk",
+            "junk_mailbox_disabled",
         )
     items = await asyncio.to_thread(
         _read_messages,
@@ -1251,6 +1275,29 @@ async def handle_inbox_config_put(request: web.Request) -> web.Response:
             "IMAP inbox and sent folders must be different",
             "invalid_field",
         )
+    if "junkFolder" in payload:
+        raw_junk_folder = payload.get("junkFolder")
+        if not isinstance(raw_junk_folder, str):
+            raise ApiError(400, "IMAP junk folder is invalid", "invalid_field")
+        junk_folder = raw_junk_folder.strip()
+    elif existing_config:
+        junk_folder = existing_config.junk_folder
+    else:
+        junk_folder = default_junk_folder_for_host(host)
+    if len(junk_folder) > 255 or any(
+        character in junk_folder for character in "\r\n\x00"
+    ):
+        raise ApiError(400, "IMAP junk folder is invalid", "invalid_field")
+    if junk_folder and any(
+        junk_folder.casefold() == other_folder.casefold()
+        for other_folder in (folder, sent_folder, trash_folder)
+        if other_folder
+    ):
+        raise ApiError(
+            400,
+            "IMAP junk folder must be different from inbox, sent, and trash folders",
+            "invalid_field",
+        )
     use_ssl = payload.get("useSsl", True)
     if not isinstance(use_ssl, bool):
         raise ApiError(400, "useSsl must be a boolean", "invalid_field")
@@ -1263,6 +1310,7 @@ async def handle_inbox_config_put(request: web.Request) -> web.Response:
         trash_folder=trash_folder,
         use_ssl=use_ssl,
         sent_folder=sent_folder,
+        junk_folder=junk_folder,
     )
     await asyncio.to_thread(save_config, inbox_config, str(config.inbox_config_file))
     await asyncio.to_thread(_ensure_db, config)
@@ -1332,6 +1380,7 @@ async def handle_inbox_sync(request: web.Request) -> web.Response:
     )
     inbox_config = _load_inbox_or_error(config)
     sent_error = None
+    junk_error = None
     try:
         push_service = request.app[INBOX_PUSH_SERVICE_KEY]
         if push_service is None:
@@ -1349,6 +1398,17 @@ async def handle_inbox_sync(request: web.Request) -> web.Response:
                     )
                 except Exception as exc:
                     sent_error = _external_error_detail(exc, inbox_config.password)
+            junk_inserted = []
+            if inbox_config.junk_folder:
+                try:
+                    junk_inserted = await asyncio.to_thread(
+                        sync_inbox,
+                        inbox_config.for_folder(inbox_config.junk_folder),
+                        str(config.db_file),
+                        limit,
+                    )
+                except Exception as exc:
+                    junk_error = _external_error_detail(exc, inbox_config.password)
         else:
             result = await asyncio.to_thread(
                 push_service.sync_mailboxes_configured,
@@ -1357,7 +1417,9 @@ async def handle_inbox_sync(request: web.Request) -> web.Response:
             )
             inbox_inserted = result.inbox
             sent_inserted = result.sent
+            junk_inserted = result.junk
             sent_error = result.sent_error
+            junk_error = result.junk_error
     except InboxPushSyncError as exc:
         raise ApiError(
             502,
@@ -1367,13 +1429,15 @@ async def handle_inbox_sync(request: web.Request) -> web.Response:
     except Exception as exc:
         detail = _external_error_detail(exc, inbox_config.password)
         raise ApiError(502, f"IMAP sync failed: {detail}", "inbox_sync_failed") from exc
-    inserted = [*inbox_inserted, *sent_inserted]
+    inserted = [*inbox_inserted, *sent_inserted, *junk_inserted]
     return _json_ok(
         {
             "inserted": len(inserted),
             "inboxInserted": len(inbox_inserted),
             "sentInserted": len(sent_inserted),
             "sentError": sent_error,
+            "junkInserted": len(junk_inserted),
+            "junkError": junk_error,
             "messages": inserted[:20],
         }
     )
@@ -1401,6 +1465,7 @@ async def handle_message_delete(request: web.Request) -> web.Response:
 
     config = request.app[CONFIG_KEY]
     inbox_config = _load_inbox_or_error(config)
+    allowed_account_keys = _configured_account_keys(config)
     try:
         result = await asyncio.to_thread(
             delete_message,
@@ -1408,6 +1473,7 @@ async def handle_message_delete(request: web.Request) -> web.Response:
             message_id,
             action=action,
             db_file=str(config.db_file),
+            allowed_account_keys=allowed_account_keys,
         )
     except Exception as exc:
         raise _message_operation_api_error(exc, inbox_config) from exc
@@ -1460,6 +1526,7 @@ async def handle_message_resolution(request: web.Request) -> web.Response:
 
     config = request.app[CONFIG_KEY]
     inbox_config = _load_inbox_or_error(config)
+    allowed_account_keys = _configured_account_keys(config)
     try:
         await asyncio.to_thread(
             resolve_message_operation,
@@ -1469,6 +1536,7 @@ async def handle_message_resolution(request: web.Request) -> web.Response:
             destination_folder=destination_folder,
             operation_updated_at=operation_updated_at,
             db_file=str(config.db_file),
+            allowed_account_keys=allowed_account_keys,
         )
         result = await asyncio.to_thread(
             delete_message,
@@ -1476,6 +1544,7 @@ async def handle_message_resolution(request: web.Request) -> web.Response:
             message_id,
             action="trash",
             db_file=str(config.db_file),
+            allowed_account_keys=allowed_account_keys,
         )
     except Exception as exc:
         raise _message_operation_api_error(exc, inbox_config) from exc

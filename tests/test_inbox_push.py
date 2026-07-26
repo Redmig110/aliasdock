@@ -115,6 +115,7 @@ class InboxPushServiceTests(unittest.TestCase):
             port=993,
             username="person@example.com",
             password="private-app-password",
+            junk_folder="Junk",
         )
 
     def test_initial_sync_and_idle_change_publish_updates(self):
@@ -203,7 +204,7 @@ class InboxPushServiceTests(unittest.TestCase):
         self.assertEqual(config_loads, ["inbox.json"])
         self.assertEqual(
             [folder for folder, _kwargs in sync_calls],
-            ["INBOX", "Sent Messages"],
+            ["INBOX", "Sent Messages", "Junk"],
         )
         self.assertTrue(all(call["cancel_check"] for _folder, call in sync_calls))
         self.assertTrue(
@@ -211,14 +212,17 @@ class InboxPushServiceTests(unittest.TestCase):
         )
         self.assertEqual(len(result.inbox), 1)
         self.assertEqual(len(result.sent), 1)
+        self.assertEqual(len(result.junk), 1)
         self.assertIsNone(result.sent_error)
+        self.assertIsNone(result.junk_error)
         self.assertEqual(
             [event["type"] for event in events],
             ["inbox_updated"],
         )
-        self.assertEqual(events[0]["inserted"], 2)
+        self.assertEqual(events[0]["inserted"], 3)
         self.assertEqual(events[0]["inboxInserted"], 1)
         self.assertEqual(events[0]["sentInserted"], 1)
+        self.assertEqual(events[0]["junkInserted"], 1)
 
     def test_configured_mailbox_sync_treats_sent_failure_as_partial_success(self):
         events = []
@@ -240,9 +244,38 @@ class InboxPushServiceTests(unittest.TestCase):
 
         self.assertEqual(len(result.inbox), 1)
         self.assertEqual(result.sent, [])
+        self.assertEqual(len(result.junk), 1)
         self.assertEqual(result.sent_error, "Sent folder is unavailable")
-        self.assertEqual(events[0]["inserted"], 1)
+        self.assertIsNone(result.junk_error)
+        self.assertEqual(events[0]["inserted"], 2)
+        self.assertEqual(events[0]["junkInserted"], 1)
         self.assertEqual(events[0]["sentError"], "Sent folder is unavailable")
+
+    def test_configured_mailbox_sync_treats_junk_failure_as_partial_success(self):
+        events = []
+
+        def sync_runner(config, **_kwargs):
+            if config.folder == "Junk":
+                raise RuntimeError("Junk folder is unavailable")
+            return [{"folder": config.folder}]
+
+        service = InboxPushService(
+            "inbox.json",
+            "mail.db",
+            events.append,
+            config_loader=lambda _path: self.config,
+            sync_runner=sync_runner,
+        )
+
+        result = service.sync_mailboxes_configured(100, reason="manual")
+
+        self.assertEqual(len(result.inbox), 1)
+        self.assertEqual(len(result.sent), 1)
+        self.assertEqual(result.junk, [])
+        self.assertIsNone(result.sent_error)
+        self.assertEqual(result.junk_error, "Junk folder is unavailable")
+        self.assertEqual(events[0]["inserted"], 2)
+        self.assertEqual(events[0]["junkError"], "Junk folder is unavailable")
 
     def test_configured_mailbox_sync_skips_disabled_sent_folder(self):
         config = InboxConfig(
@@ -251,6 +284,7 @@ class InboxPushServiceTests(unittest.TestCase):
             username="person@example.com",
             password="app-password",
             sent_folder="",
+            junk_folder="",
         )
         folders = []
         service = InboxPushService(
@@ -266,6 +300,8 @@ class InboxPushServiceTests(unittest.TestCase):
         self.assertEqual(folders, ["INBOX"])
         self.assertEqual(result.sent, [])
         self.assertIsNone(result.sent_error)
+        self.assertEqual(result.junk, [])
+        self.assertIsNone(result.junk_error)
 
     def test_password_is_redacted_from_status_errors(self):
         service = InboxPushService("inbox.json", "mail.db", lambda _event: None)

@@ -21,7 +21,7 @@ IC-VeilMail turns the original Hide My Email command-line workflow into a comple
 - Generate and reserve iCloud Hide My Email addresses with labels.
 - Sync existing aliases and edit labels in iCloud or only in the local database.
 - Track aliases as available, used, or trashed; permanently delete eligible cloud aliases after confirmation.
-- Sync inbox and sent mail through IMAP, keep the inbox current with IMAP IDLE, and extract verification codes locally.
+- Sync inbox, sent, and junk mail through IMAP, keep the inbox current with IMAP IDLE, and extract verification codes locally.
 - Search, inspect, select, move, and permanently delete mailbox messages.
 - Send new mail or reply from the matching Hide My Email address by reusing the saved iCloud web session.
 - Send plain-text or rich HTML mail with CC, BCC, attachments, and CID-backed inline images through a separately configured SMTP account.
@@ -75,9 +75,10 @@ Configure IMAP in **Settings** to receive forwarded mail. For iCloud Mail, use:
 - Password: an Apple app-specific password
 - Inbox folder: `INBOX`
 - Sent folder: `Sent Messages`
+- Junk folder: `Junk`
 - Trash folder: `Deleted Messages`
 
-The mail console can switch between **Inbox / Sent**. IMAP IDLE watches only the inbox; **Sync Mail** refreshes both configured folders. The Sent folder is optional: leave it blank to disable the Sent view, or set the provider's actual folder name. Existing iCloud configurations migrate to `Sent Messages` automatically.
+The mail console can switch between **Inbox / Sent / Junk**. IMAP IDLE watches only the inbox; **Sync Mail** refreshes every configured folder. Sent and Junk are optional: leave either folder blank to disable that view, or enter the provider's actual folder name. Existing iCloud configurations migrate to `Sent Messages` and `Junk` automatically. iCloud automatically deletes messages from Junk after 30 days, as described in [Apple's iCloud Mail guide](https://support.apple.com/en-euro/guide/icloud/mm6b1a2ced/icloud).
 
 Apple stores Hide My Email Sent copies with the primary account and an internal relay address instead of the public hidden sender. IC-VeilMail records that local route when sending and can recover older messages during iCloud address sync from Apple's exact owner, relay, hidden-address, and recipient mapping. Unresolved messages remain unidentified instead of presenting the primary account as a hidden address.
 

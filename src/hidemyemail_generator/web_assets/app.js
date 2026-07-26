@@ -99,6 +99,7 @@ const state = {
     configured: false,
     folder: "INBOX",
     sentFolder: "",
+    junkFolder: "",
     trashFolder: "Deleted Messages",
   },
   smtpConfig: { configured: false },
@@ -121,11 +122,23 @@ function sentMailboxConfigured() {
   return Boolean(String(state.inboxConfig.sentFolder || "").trim());
 }
 
+function junkMailboxConfigured() {
+  return Boolean(String(state.inboxConfig.junkFolder || "").trim());
+}
+
 function messageIsSent(row) {
   const sentFolder = String(state.inboxConfig.sentFolder || "").trim();
   return Boolean(
     sentFolder
       && String(row?.folder || "").toLocaleLowerCase() === sentFolder.toLocaleLowerCase(),
+  );
+}
+
+function messageIsJunk(row) {
+  const junkFolder = String(state.inboxConfig.junkFolder || "").trim();
+  return Boolean(
+    junkFolder
+      && String(row?.folder || "").toLocaleLowerCase() === junkFolder.toLocaleLowerCase(),
   );
 }
 
@@ -430,7 +443,7 @@ function renderInboxPushStatus(push = {}) {
   const labels = {
     starting: "启动监听",
     connecting: "连接中",
-    connected: state.mailbox === "sent" ? "收件箱实时" : "实时收信",
+    connected: state.mailbox === "inbox" ? "实时收信" : "收件箱实时",
     reconnecting: "等待重连",
     unsupported: "不支持推送",
     unconfigured: "等待配置",
@@ -935,10 +948,16 @@ function updateMessageSelectionUi() {
   document.querySelectorAll("[data-mailbox]").forEach((button) => {
     const sentUnavailable = button.dataset.mailbox === "sent"
       && !sentMailboxConfigured();
-    button.disabled = mutationBusy || sentUnavailable;
-    button.title = sentUnavailable
-      ? "在设置中填写已发送文件夹后启用"
-      : "";
+    const junkUnavailable = button.dataset.mailbox === "junk"
+      && !junkMailboxConfigured();
+    button.disabled = mutationBusy || sentUnavailable || junkUnavailable;
+    if (sentUnavailable) {
+      button.title = "在设置中填写已发送文件夹后启用";
+    } else if (junkUnavailable) {
+      button.title = "在设置中填写垃圾邮件文件夹后启用";
+    } else {
+      button.title = "";
+    }
   });
   document.querySelectorAll(".message-row-checkbox").forEach((checkbox) => {
     const messageId = Number(checkbox.dataset.messageId);
@@ -1291,7 +1310,7 @@ function makeMessageActions(row) {
     return actions;
   }
 
-  if (state.mailbox === "inbox" && row.hme_address && row.sender) {
+  if (!messageIsSent(row) && row.hme_address && row.sender) {
     const replyButton = makeMessageActionButton(
       "reply",
       "回复",
@@ -1344,6 +1363,7 @@ function closeMessageDetail() {
 
 function populateMessageDetail(row, { loading = false } = {}) {
   const sentMailbox = messageIsSent(row);
+  const junkMailbox = messageIsJunk(row);
   setText("message-detail-title", row.subject || "(无主题)", "(无主题)");
   setText("message-detail-sender-label", sentMailbox ? "邮件头发件人" : "发件人");
   setText("message-detail-sender", row.sender || "-", "-");
@@ -1368,7 +1388,9 @@ function populateMessageDetail(row, { loading = false } = {}) {
   const detailNote = byId("message-detail-note");
   detailNote.textContent = sentMailbox
     ? "这封旧邮件目前只有本地摘要，再次同步邮件后可补全正文。"
-    : "这封旧邮件目前只有本地摘要，再次同步收件箱后可补全正文。";
+    : junkMailbox
+      ? "这封旧邮件目前只有本地摘要，再次同步垃圾邮件后可补全正文。"
+      : "这封旧邮件目前只有本地摘要，再次同步收件箱后可补全正文。";
   detailNote.hidden = loading || row.body_complete !== false;
   const replyButton = byId("message-detail-reply-button");
   replyButton.disabled = loading || !row.can_reply_via_hme;
@@ -1422,12 +1444,17 @@ function renderMessages() {
   const empty = byId("messages-empty");
   const rows = visibleMessages();
   const sentMailbox = state.mailbox === "sent";
+  const junkMailbox = state.mailbox === "junk";
   byId("code-strip").hidden = sentMailbox;
   setText("message-address-heading", sentMailbox ? "发件身份" : "隐藏邮箱");
   setText("message-contact-heading", sentMailbox ? "收件人" : "发件人");
   byId("messages-table").setAttribute(
     "aria-label",
-    sentMailbox ? "本地已发送邮件" : "本地收件箱邮件",
+    sentMailbox
+      ? "本地已发送邮件"
+      : junkMailbox
+        ? "本地垃圾邮件"
+        : "本地收件箱邮件",
   );
   byId("message-search").placeholder = sentMailbox
     ? "搜索收件人、主题或正文"
@@ -1446,12 +1473,19 @@ function renderMessages() {
       setText("messages-empty-detail", "尝试其他发件人、主题、邮箱或正文关键词");
     } else if (state.messageFilter === "codes") {
       setText("messages-empty-title", "暂无验证码邮件");
-      setText("messages-empty-detail", "切换到全部邮件或同步收件箱");
+      setText("messages-empty-detail", "切换到全部邮件或同步邮件");
     } else {
-      setText("messages-empty-title", sentMailbox ? "暂无已发送邮件" : "本地收件箱为空");
+      setText(
+        "messages-empty-title",
+        sentMailbox ? "暂无已发送邮件" : junkMailbox ? "垃圾邮件为空" : "本地收件箱为空",
+      );
       setText(
         "messages-empty-detail",
-        sentMailbox ? "同步邮件后显示服务器已发送文件夹" : "配置 IMAP 后同步邮件",
+        sentMailbox
+          ? "同步邮件后显示服务器已发送文件夹"
+          : junkMailbox
+            ? "同步邮件后显示服务器垃圾邮件文件夹"
+            : "配置 IMAP 后同步邮件",
       );
     }
   }
@@ -1628,16 +1662,20 @@ async function handleInboxSync() {
       body: { limit: 100 },
     }));
     state.selectedMessageIds.clear();
-    if (result.sentError) {
+    const syncErrors = [
+      result.sentError ? `已发送：${result.sentError}` : "",
+      result.junkError ? `垃圾邮件：${result.junkError}` : "",
+    ].filter(Boolean);
+    if (syncErrors.length) {
       toast(
-        "收件箱已同步，已发送同步失败",
-        result.sentError,
+        "部分邮箱同步失败",
+        syncErrors.join("；"),
         "warning",
       );
     } else {
       toast(
         "邮件同步完成",
-        `收件箱新增 ${result.inboxInserted || 0} 封，已发送新增 ${result.sentInserted || 0} 封`,
+        `收件箱新增 ${result.inboxInserted || 0} 封，已发送新增 ${result.sentInserted || 0} 封，垃圾邮件新增 ${result.junkInserted || 0} 封`,
       );
     }
     const refreshResults = await Promise.allSettled([
@@ -1807,9 +1845,13 @@ async function loadInboxConfig() {
     configured: Boolean(config.configured),
     folder: config.folder || "INBOX",
     sentFolder: typeof config.sentFolder === "string" ? config.sentFolder : "",
+    junkFolder: typeof config.junkFolder === "string" ? config.junkFolder : "",
     trashFolder: config.trashFolder || "Deleted Messages",
   };
-  if (state.mailbox === "sent" && !sentMailboxConfigured()) {
+  if (
+    (state.mailbox === "sent" && !sentMailboxConfigured())
+    || (state.mailbox === "junk" && !junkMailboxConfigured())
+  ) {
     state.mailbox = "inbox";
     state.messageFilter = "all";
     state.selectedMessageIds.clear();
@@ -1818,6 +1860,7 @@ async function loadInboxConfig() {
     button.setAttribute("aria-pressed", String(button.dataset.mailbox === state.mailbox));
   });
   byId("imap-sent-folder").value = state.inboxConfig.sentFolder;
+  byId("imap-junk-folder").value = state.inboxConfig.junkFolder;
   byId("imap-trash-folder").value = state.inboxConfig.trashFolder;
   if (!config.configured) {
     renderMessages();
@@ -1843,6 +1886,7 @@ async function handleInboxConfigSave(event) {
     password: byId("imap-password").value,
     folder: byId("imap-folder").value.trim(),
     sentFolder: byId("imap-sent-folder").value.trim(),
+    junkFolder: byId("imap-junk-folder").value.trim(),
     trashFolder: byId("imap-trash-folder").value.trim(),
     useSsl: byId("imap-ssl").checked,
   };
@@ -2869,6 +2913,9 @@ function bindFilters() {
         return;
       }
       if (button.dataset.mailbox === "sent" && !sentMailboxConfigured()) {
+        return;
+      }
+      if (button.dataset.mailbox === "junk" && !junkMailboxConfigured()) {
         return;
       }
       state.mailbox = button.dataset.mailbox;

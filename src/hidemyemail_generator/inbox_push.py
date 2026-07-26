@@ -6,7 +6,7 @@ import re
 import select
 import threading
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable
 
@@ -49,6 +49,8 @@ class MailboxSyncResult:
     inbox: list[dict]
     sent: list[dict]
     sent_error: str | None = None
+    junk: list[dict] = field(default_factory=list)
+    junk_error: str | None = None
 
 
 def _close_mailbox(mailbox: imaplib.IMAP4 | None) -> None:
@@ -283,21 +285,45 @@ class InboxPushService:
                     except Exception as exc:
                         self._raise_if_cancelled(generation)
                         sent_error = self._safe_error(exc, sent_config)
+                junk: list[dict] = []
+                junk_error = None
+                if (
+                    config.junk_folder
+                    and config.junk_folder.casefold() != config.folder.casefold()
+                ):
+                    junk_config = config.for_folder(config.junk_folder)
+                    try:
+                        junk = self._sync_folder_locked(
+                            junk_config,
+                            limit,
+                            drain=False,
+                            generation=generation,
+                        )
+                    except InboxSyncCancelledError:
+                        raise
+                    except Exception as exc:
+                        self._raise_if_cancelled(generation)
+                        junk_error = self._safe_error(exc, junk_config)
                 event: dict[str, object] = {
                     "type": "inbox_updated",
                     "reason": reason,
-                    "inserted": len(inbox) + len(sent),
+                    "inserted": len(inbox) + len(sent) + len(junk),
                     "inboxInserted": len(inbox),
                     "sentInserted": len(sent),
+                    "junkInserted": len(junk),
                     "at": utc_now(),
                 }
                 if sent_error:
                     event["sentError"] = sent_error
+                if junk_error:
+                    event["junkError"] = junk_error
                 self._publish(event)
                 return MailboxSyncResult(
                     inbox=inbox,
                     sent=sent,
+                    junk=junk,
                     sent_error=sent_error,
+                    junk_error=junk_error,
                 )
             except Exception as exc:
                 raise InboxPushSyncError(self._safe_error(exc, config)) from None
