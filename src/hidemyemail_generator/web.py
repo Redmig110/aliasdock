@@ -2,9 +2,12 @@ import asyncio
 import base64
 import binascii
 import datetime
+import ipaddress
 import json
 import logging
 import re
+import socket
+import ssl
 import threading
 import webbrowser
 from dataclasses import dataclass
@@ -12,7 +15,10 @@ from email.utils import getaddresses
 from html.parser import HTMLParser
 from pathlib import Path
 from typing import Any
+from urllib.parse import quote, urlsplit, urlunsplit
 
+import aiohttp
+import certifi
 import click
 from aiohttp import web
 
@@ -93,7 +99,7 @@ MESSAGE_VIEWER_CSP = (
 )
 MESSAGE_VIEWER_REMOTE_IMAGE_CSP = (
     "default-src 'none'; script-src 'self'; style-src 'unsafe-inline'; "
-    "img-src data: https:; font-src data:; connect-src 'none'; media-src 'none'; "
+    "img-src data: 'self'; font-src data:; connect-src 'none'; media-src 'none'; "
     "frame-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'; "
     "frame-ancestors 'self'"
 )
@@ -106,6 +112,12 @@ MAX_SMTP_ATTACHMENT_COUNT = 10
 MAX_SMTP_ATTACHMENT_BYTES = 14 * 1024 * 1024
 MAX_SMTP_TOTAL_ATTACHMENT_BYTES = 14 * 1024 * 1024
 MAX_SMTP_REQUEST_BYTES = 32 * 1024 * 1024
+MAX_REMOTE_IMAGE_URL_LENGTH = 8_192
+MAX_REMOTE_IMAGE_BYTES = 5 * 1024 * 1024
+REMOTE_IMAGE_CONTENT_TYPES = frozenset(
+    {"image/avif", "image/gif", "image/jpeg", "image/png", "image/webp"}
+)
+REMOTE_IMAGE_FAKE_IP_NETWORKS = (ipaddress.ip_network("198.18.0.0/15"),)
 SMTP_INLINE_IMAGE_TYPES = frozenset(
     {"image/gif", "image/jpeg", "image/png", "image/webp"}
 )
@@ -146,6 +158,50 @@ class ApiError(Exception):
         self.status = status
         self.message = message
         self.code = code
+
+
+class _PinnedHostResolver(aiohttp.abc.AbstractResolver):
+    def __init__(
+        self,
+        hostname: str,
+        addresses: tuple[ipaddress.IPv4Address | ipaddress.IPv6Address, ...],
+    ) -> None:
+        self._hostname = hostname
+        self._addresses = addresses
+
+    async def resolve(
+        self,
+        host: str,
+        port: int = 0,
+        family: socket.AddressFamily = socket.AF_INET,
+    ) -> list[aiohttp.abc.ResolveResult]:
+        if host.rstrip(".").lower() != self._hostname:
+            raise OSError("Remote image resolver host mismatch")
+        results = []
+        for address in self._addresses:
+            address_family = (
+                socket.AF_INET6
+                if isinstance(address, ipaddress.IPv6Address)
+                else socket.AF_INET
+            )
+            if family not in {socket.AF_UNSPEC, address_family}:
+                continue
+            results.append(
+                aiohttp.abc.ResolveResult(
+                    hostname=host,
+                    host=str(address),
+                    port=port,
+                    family=address_family,
+                    proto=socket.IPPROTO_TCP,
+                    flags=socket.AI_NUMERICHOST,
+                )
+            )
+        if not results:
+            raise OSError("Remote image host has no compatible address")
+        return results
+
+    async def close(self) -> None:
+        return None
 
 
 CONFIG_KEY = web.AppKey("config", WebConfig)
@@ -198,6 +254,10 @@ class InboxEventBroker:
 
 INBOX_EVENT_BROKER_KEY = web.AppKey("inbox_event_broker", InboxEventBroker)
 INBOX_PUSH_SERVICE_KEY = web.AppKey("inbox_push_service", InboxPushService | None)
+REMOTE_IMAGE_FETCH_SEMAPHORE_KEY = web.AppKey(
+    "remote_image_fetch_semaphore",
+    asyncio.Semaphore,
+)
 
 
 def _validate_region(value: Any) -> str:
@@ -893,6 +953,245 @@ async def handle_messages(request: web.Request) -> web.Response:
     )
 
 
+def _normalize_remote_image_url(value: Any) -> str | None:
+    candidate = str(value or "").strip()
+    if not candidate or len(candidate) > MAX_REMOTE_IMAGE_URL_LENGTH:
+        return None
+    if candidate.startswith("//"):
+        candidate = f"https:{candidate}"
+    try:
+        parsed = urlsplit(candidate)
+        port = parsed.port
+    except ValueError:
+        return None
+    if (
+        parsed.scheme.lower() != "https"
+        or not parsed.hostname
+        or parsed.username is not None
+        or parsed.password is not None
+        or port not in {None, 443}
+    ):
+        return None
+    try:
+        hostname = parsed.hostname.rstrip(".").encode("idna").decode("ascii").lower()
+    except UnicodeError:
+        return None
+    if not hostname:
+        return None
+    netloc = f"[{hostname}]" if ":" in hostname else hostname
+    path = quote(parsed.path or "/", safe="/%:@!$&'()*+,;=-._~")
+    query = quote(parsed.query, safe="!$&'()*+,-./:;=?@_%~")
+    normalized = urlunsplit(("https", netloc, path, query, ""))
+    return normalized if len(normalized) <= MAX_REMOTE_IMAGE_URL_LENGTH else None
+
+
+def _small_image_dimension(value: str | None) -> bool:
+    match = re.fullmatch(r"\s*(\d+(?:\.\d+)?)\s*(?:px)?\s*", value or "", re.I)
+    return bool(match and float(match.group(1)) <= 1)
+
+
+def _is_tracking_pixel_attributes(attributes: dict[str, str]) -> bool:
+    width = attributes.get("width")
+    height = attributes.get("height")
+    style = attributes.get("style", "")
+    if width is None:
+        match = re.search(r"(?:^|;)\s*width\s*:\s*([^;]+)", style, re.I)
+        width = match.group(1) if match else None
+    if height is None:
+        match = re.search(r"(?:^|;)\s*height\s*:\s*([^;]+)", style, re.I)
+        height = match.group(1) if match else None
+    return _small_image_dimension(width) and _small_image_dimension(height)
+
+
+class _MessageImageSourceParser(HTMLParser):
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self.sources: set[str] = set()
+
+    def handle_starttag(
+        self,
+        tag: str,
+        attrs: list[tuple[str, str | None]],
+    ) -> None:
+        attributes = {
+            str(name).lower(): str(value or "") for name, value in attrs if name
+        }
+        background = _normalize_remote_image_url(attributes.get("background"))
+        if background:
+            self.sources.add(background)
+        if tag.lower() != "img" or _is_tracking_pixel_attributes(attributes):
+            return
+        source = _normalize_remote_image_url(attributes.get("src"))
+        if source:
+            self.sources.add(source)
+
+    def handle_startendtag(
+        self,
+        tag: str,
+        attrs: list[tuple[str, str | None]],
+    ) -> None:
+        self.handle_starttag(tag, attrs)
+
+
+def _message_remote_image_sources(body_html: str) -> set[str]:
+    parser = _MessageImageSourceParser()
+    parser.feed(body_html)
+    parser.close()
+    return parser.sources
+
+
+async def _resolve_public_image_host(
+    hostname: str,
+) -> tuple[ipaddress.IPv4Address | ipaddress.IPv6Address, ...]:
+    try:
+        addresses = [ipaddress.ip_address(hostname)]
+        literal_hostname = True
+    except ValueError:
+        literal_hostname = False
+        if "." not in hostname or hostname.endswith(
+            (".internal", ".lan", ".local", ".localhost")
+        ):
+            raise ApiError(
+                403,
+                "Remote image host is not public",
+                "remote_image_forbidden",
+            )
+        try:
+            records = await asyncio.to_thread(
+                socket.getaddrinfo,
+                hostname,
+                443,
+                socket.AF_UNSPEC,
+                socket.SOCK_STREAM,
+                socket.IPPROTO_TCP,
+            )
+        except OSError as exc:
+            raise ApiError(
+                502,
+                "Remote image host could not be resolved",
+                "remote_image_unavailable",
+            ) from exc
+        addresses = []
+        for record in records:
+            try:
+                address = ipaddress.ip_address(str(record[4][0]).split("%", 1)[0])
+            except ValueError:
+                continue
+            if address not in addresses:
+                addresses.append(address)
+    if not addresses:
+        raise ApiError(
+            502,
+            "Remote image host has no usable address",
+            "remote_image_unavailable",
+        )
+
+    def allowed_address(
+        address: ipaddress.IPv4Address | ipaddress.IPv6Address,
+    ) -> bool:
+        if address.is_global and not address.is_multicast:
+            return True
+        return not literal_hostname and any(
+            address in network for network in REMOTE_IMAGE_FAKE_IP_NETWORKS
+        )
+
+    if any(not allowed_address(address) for address in addresses):
+        raise ApiError(
+            403,
+            "Remote image host is not public",
+            "remote_image_forbidden",
+        )
+    return tuple(addresses)
+
+
+async def _fetch_remote_message_image_once(url: str) -> tuple[bytes, str]:
+    parsed = urlsplit(url)
+    hostname = str(parsed.hostname or "")
+    addresses = await _resolve_public_image_host(hostname)
+    resolver = _PinnedHostResolver(hostname, addresses)
+    ssl_context = ssl.create_default_context(cafile=certifi.where())
+    connector = aiohttp.TCPConnector(
+        resolver=resolver,
+        use_dns_cache=False,
+        force_close=True,
+        ssl=ssl_context,
+    )
+    timeout = aiohttp.ClientTimeout(total=18, connect=8, sock_read=8)
+    try:
+        async with aiohttp.ClientSession(
+            connector=connector,
+            timeout=timeout,
+            cookie_jar=aiohttp.DummyCookieJar(),
+            trust_env=False,
+            headers={
+                "Accept": "image/avif,image/webp,image/png,image/jpeg,image/gif",
+                "Accept-Encoding": "identity",
+                "User-Agent": "IC-VeilMail/2.0 remote-image-proxy",
+            },
+        ) as session:
+            async with session.get(url, allow_redirects=False) as response:
+                if response.status != 200:
+                    raise ApiError(
+                        502,
+                        f"Remote image returned HTTP {response.status}",
+                        "remote_image_unavailable",
+                    )
+                content_type = (
+                    response.headers.get("Content-Type", "")
+                    .split(";", 1)[0]
+                    .strip()
+                    .lower()
+                )
+                if content_type not in REMOTE_IMAGE_CONTENT_TYPES:
+                    raise ApiError(
+                        415,
+                        "Remote resource is not a supported image",
+                        "remote_image_type_unsupported",
+                    )
+                if (
+                    response.content_length is not None
+                    and response.content_length > MAX_REMOTE_IMAGE_BYTES
+                ):
+                    raise ApiError(
+                        413,
+                        "Remote image is too large",
+                        "remote_image_too_large",
+                    )
+                body = bytearray()
+                async for chunk in response.content.iter_chunked(64 * 1024):
+                    body.extend(chunk)
+                    if len(body) > MAX_REMOTE_IMAGE_BYTES:
+                        raise ApiError(
+                            413,
+                            "Remote image is too large",
+                            "remote_image_too_large",
+                        )
+                return bytes(body), content_type
+    except ApiError:
+        raise
+    except (aiohttp.ClientError, asyncio.TimeoutError, OSError) as exc:
+        raise ApiError(
+            502,
+            "Remote image could not be loaded",
+            "remote_image_unavailable",
+        ) from exc
+
+
+async def _fetch_remote_message_image(url: str) -> tuple[bytes, str]:
+    for attempt in range(2):
+        try:
+            return await _fetch_remote_message_image_once(url)
+        except ApiError as exc:
+            retryable = isinstance(
+                exc.__cause__,
+                (aiohttp.ClientError, asyncio.TimeoutError, OSError),
+            )
+            if attempt == 1 or not retryable:
+                raise
+            await asyncio.sleep(0.25)
+    raise AssertionError("Remote image retry loop did not return")
+
+
 def _read_message_detail(config: WebConfig, message_id: int) -> dict | None:
     conn = connect_db(str(config.db_file))
     try:
@@ -952,6 +1251,41 @@ async def handle_message_detail(request: web.Request) -> web.Response:
     if item is None:
         raise ApiError(404, "Message was not found", "message_not_found")
     return _json_ok(item)
+
+
+async def handle_message_image(request: web.Request) -> web.Response:
+    message_id = _bounded_int(
+        request.match_info.get("message_id"),
+        label="Message id",
+        minimum=1,
+        maximum=9_223_372_036_854_775_807,
+        default=1,
+    )
+    requested_url = str(request.query.get("url") or "")
+    normalized_url = _normalize_remote_image_url(requested_url)
+    if normalized_url is None:
+        raise ApiError(400, "A valid HTTPS image URL is required", "invalid_image_url")
+    item = await asyncio.to_thread(
+        _read_message_detail,
+        request.app[CONFIG_KEY],
+        message_id,
+    )
+    if item is None:
+        raise ApiError(404, "Message was not found", "message_not_found")
+    allowed_sources = _message_remote_image_sources(str(item.get("body_html") or ""))
+    if normalized_url not in allowed_sources:
+        raise ApiError(
+            403,
+            "Image URL is not allowed for this message",
+            "remote_image_forbidden",
+        )
+    async with request.app[REMOTE_IMAGE_FETCH_SEMAPHORE_KEY]:
+        body, content_type = await _fetch_remote_message_image(normalized_url)
+    response = web.Response(body=body, content_type=content_type)
+    response.headers["Cache-Control"] = "private, max-age=3600"
+    response.headers["Content-Disposition"] = "inline"
+    response.headers["Cross-Origin-Resource-Policy"] = "cross-origin"
+    return response
 
 
 def _icloud_error(result: dict | None, action: str) -> str | None:
@@ -2207,6 +2541,7 @@ def create_app(
     app[ALLOWED_HOSTS_KEY] = frozenset({"127.0.0.1", "localhost", "::1"})
     app[INBOX_EVENT_BROKER_KEY] = InboxEventBroker(enabled=enable_inbox_push)
     app[INBOX_PUSH_SERVICE_KEY] = None
+    app[REMOTE_IMAGE_FETCH_SEMAPHORE_KEY] = asyncio.Semaphore(2)
     if enable_inbox_push:
         app.cleanup_ctx.append(_inbox_push_context)
     app.router.add_get("/", handle_index)
@@ -2221,6 +2556,10 @@ def create_app(
     )
     app.router.add_delete("/api/addresses", handle_address_delete)
     app.router.add_get("/api/messages", handle_messages)
+    app.router.add_get(
+        "/api/messages/{message_id:\\d+}/image",
+        handle_message_image,
+    )
     app.router.add_get("/api/messages/{message_id}", handle_message_detail)
     app.router.add_delete("/api/messages", handle_message_delete)
     app.router.add_post("/api/messages/resolve", handle_message_resolution)

@@ -1,11 +1,13 @@
 import asyncio
 import base64
 import json
+import socket
 import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import ANY, AsyncMock, MagicMock, patch
 
+import aiohttp
 from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
 from click.testing import CliRunner
@@ -32,8 +34,11 @@ from hidemyemail_generator.outbox import (
 )
 from hidemyemail_generator.web import (
     INBOX_EVENT_BROKER_KEY,
+    ApiError,
     InboxEventBroker,
     WebConfig,
+    _fetch_remote_message_image,
+    _resolve_public_image_host,
     create_app,
     handle_events,
     main as web_main,
@@ -139,7 +144,7 @@ class WebApplicationTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("<strong>IC-VeilMail</strong>", page)
         self.assertIn('data-lucide="cloud"', page)
         self.assertNotIn('data-lucide="shield-check"', page)
-        self.assertIn('/assets/favicon.svg?v=2.0.0-41', page)
+        self.assertIn('/assets/favicon.svg?v=2.0.0-42', page)
         self.assertIn('id="smtp-config-form"', page)
         self.assertIn('id="compose-dialog"', page)
         self.assertIn('id="compose-rich-body"', page)
@@ -176,8 +181,8 @@ class WebApplicationTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn('data-mailbox="junk"', page)
         self.assertIn('id="message-resolution-dialog"', page)
         self.assertIn('id="message-detail-dialog"', page)
-        self.assertIn('/assets/app.css?v=2.0.0-41', page)
-        self.assertIn('/assets/app.js?v=2.0.0-41', page)
+        self.assertIn('/assets/app.css?v=2.0.0-42', page)
+        self.assertIn('/assets/app.js?v=2.0.0-42', page)
         self.assertIn('id="message-search"', page)
         self.assertIn('aria-label="搜索邮件"', page)
         self.assertIn('id="select-all-messages"', page)
@@ -280,6 +285,7 @@ class WebApplicationTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn('messageDetailRemoteImages', script)
         self.assertIn('messageDetailRemoteImageCount', script)
         self.assertIn('&remote=1', script)
+        self.assertIn("imageProxyBase: `/api/messages/${encodeURIComponent", script)
         self.assertIn('发件方可能获知图片已打开', script)
         self.assertIn('detail?.body_html?.trim()', script)
 
@@ -298,24 +304,31 @@ class WebApplicationTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("script-src 'unsafe-inline'", policy)
         self.assertEqual(response.headers["Cache-Control"], "no-store")
         page = await response.text()
-        self.assertIn('/assets/message-viewer.js?v=2.0.0-41', page)
+        self.assertIn('/assets/message-viewer.js?v=2.0.0-42', page)
 
         response = await self.client.get("/assets/message-viewer.html?remote=1")
         remote_policy = response.headers["Content-Security-Policy"]
-        self.assertIn("img-src data: https:", remote_policy)
+        self.assertIn("img-src data: 'self'", remote_policy)
+        self.assertNotIn("img-src data: https:", remote_policy)
         self.assertNotIn("img-src data: http:", remote_policy)
 
         response = await self.client.get("/assets/message-viewer.js")
         script = await response.text()
         self.assertEqual(response.status, 200)
         self.assertIn('event.source !== window.parent', script)
-        self.assertIn('new DOMParser()', script)
+        self.assertIn('document.createElement("template")', script)
         self.assertIn('document.write(result.html)', script)
         self.assertIn('allowRemoteImages: event.data.allowRemoteImages === true', script)
         self.assertIn('normalizeImageSource', script)
+        self.assertIn('normalizeImageProxyBase', script)
+        self.assertIn('proxyRemoteImage', script)
+        self.assertIn('isTrackingPixel', script)
         self.assertIn('remoteImageCount', script)
         self.assertIn('blockedRemoteImageCount', script)
-        self.assertIn('const imagePolicy = allowRemoteImages ? "data: https:" : "data:"', script)
+        self.assertIn(
+            'const imagePolicy = remoteImagesEnabled ? "data: \'self\'" : "data:"',
+            script,
+        )
         self.assertIn('img:not([src]) { display: none !important; }', script)
         self.assertIn('@media (max-width: 600px)', script)
         self.assertIn('body * { box-sizing: border-box !important', script)
@@ -603,6 +616,144 @@ class WebApplicationTests(unittest.IsolatedAsyncioTestCase):
         missing = await response.json()
         self.assertEqual(response.status, 404)
         self.assertEqual(missing["error"]["code"], "message_not_found")
+
+    async def test_proxies_only_images_declared_by_the_current_message(self):
+        active_config = self._save_inbox_config()
+        allowed_url = "https://cdn.example.com/logo.png?campaign=mail&v=1"
+        tracker_url = "https://tracker.example.com/open.gif?id=123"
+        body_html = (
+            '<img src="https://cdn.example.com/logo.png?campaign=mail&amp;v=1" '
+            'width="112" height="33" alt="Logo">'
+            '<img src="https://tracker.example.com/open.gif?id=123" '
+            'width="1" height="1" alt="">'
+        )
+        conn = connect_db(str(self.config.db_file))
+        try:
+            cursor = conn.execute(
+                """
+                INSERT INTO messages(
+                    account_key, folder, uid, uid_validity, sender, recipients,
+                    hme_address, subject, body_preview, body_text, body_html,
+                    received_at, created_at
+                )
+                VALUES (?, 'INBOX', 'image-detail-1', '42',
+                        'sender@example.com', 'person@example.com',
+                        'alias@icloud.com', 'Remote images', 'Preview', 'Body',
+                        ?, ?, ?)
+                """,
+                (
+                    active_config.account_key,
+                    body_html,
+                    "2026-07-25T00:01:00+00:00",
+                    "2026-07-25T00:01:00+00:00",
+                ),
+            )
+            message_id = int(cursor.lastrowid)
+            conn.commit()
+        finally:
+            conn.close()
+
+        fetcher = AsyncMock(return_value=(b"\x89PNG\r\n", "image/png"))
+        with patch(
+            "hidemyemail_generator.web._fetch_remote_message_image",
+            new=fetcher,
+        ):
+            response = await self.client.get(
+                f"/api/messages/{message_id}/image",
+                params={"url": allowed_url},
+            )
+            self.assertEqual(response.status, 200)
+            self.assertEqual(response.headers["Content-Type"], "image/png")
+            self.assertEqual(
+                response.headers["Cross-Origin-Resource-Policy"],
+                "cross-origin",
+            )
+            self.assertEqual(await response.read(), b"\x89PNG\r\n")
+            fetcher.assert_awaited_once_with(allowed_url)
+
+            for blocked_url, expected_status in (
+                ("https://cdn.example.com/not-in-message.png", 403),
+                (tracker_url, 403),
+                ("http://cdn.example.com/logo.png", 400),
+            ):
+                with self.subTest(url=blocked_url):
+                    response = await self.client.get(
+                        f"/api/messages/{message_id}/image",
+                        params={"url": blocked_url},
+                    )
+                    self.assertEqual(response.status, expected_status)
+            self.assertEqual(fetcher.await_count, 1)
+
+    async def test_remote_image_resolution_rejects_private_addresses(self):
+        with self.assertRaises(ApiError) as context:
+            await _resolve_public_image_host("127.0.0.1")
+        self.assertEqual(context.exception.status, 403)
+        self.assertEqual(context.exception.code, "remote_image_forbidden")
+
+        private_record = (
+            socket.AF_INET,
+            socket.SOCK_STREAM,
+            socket.IPPROTO_TCP,
+            "",
+            ("10.0.0.5", 443),
+        )
+        with patch(
+            "hidemyemail_generator.web.socket.getaddrinfo",
+            return_value=[private_record],
+        ):
+            with self.assertRaises(ApiError):
+                await _resolve_public_image_host("images.example.com")
+
+        fake_ip_record = (
+            socket.AF_INET,
+            socket.SOCK_STREAM,
+            socket.IPPROTO_TCP,
+            "",
+            ("198.18.0.95", 443),
+        )
+        with patch(
+            "hidemyemail_generator.web.socket.getaddrinfo",
+            return_value=[fake_ip_record],
+        ):
+            addresses = await _resolve_public_image_host("images.example.com")
+        self.assertEqual(str(addresses[0]), "198.18.0.95")
+
+        with self.assertRaises(ApiError):
+            await _resolve_public_image_host("198.18.0.95")
+
+    async def test_remote_image_fetch_retries_only_transport_failures(self):
+        transient_error = ApiError(
+            502,
+            "Remote image could not be loaded",
+            "remote_image_unavailable",
+        )
+        transient_error.__cause__ = aiohttp.ClientConnectionError("temporary")
+        fetch_once = AsyncMock(side_effect=[transient_error, (b"image", "image/png")])
+        with patch(
+            "hidemyemail_generator.web._fetch_remote_message_image_once",
+            new=fetch_once,
+        ):
+            result = await _fetch_remote_message_image(
+                "https://images.example.com/logo.png"
+            )
+        self.assertEqual(result, (b"image", "image/png"))
+        self.assertEqual(fetch_once.await_count, 2)
+
+        permanent_error = ApiError(
+            415,
+            "Remote resource is not a supported image",
+            "remote_image_type_unsupported",
+        )
+        fetch_once = AsyncMock(side_effect=permanent_error)
+        with patch(
+            "hidemyemail_generator.web._fetch_remote_message_image_once",
+            new=fetch_once,
+        ):
+            with self.assertRaises(ApiError):
+                await _fetch_remote_message_image(
+                    "https://images.example.com/not-an-image"
+                )
+        self.assertEqual(fetch_once.await_count, 1)
 
     async def test_missing_or_invalid_inbox_config_hides_cached_messages(self):
         conn = connect_db(str(self.config.db_file))

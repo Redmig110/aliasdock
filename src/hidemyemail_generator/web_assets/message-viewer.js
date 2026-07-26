@@ -30,6 +30,7 @@ const BLOCKED_TAGS = new Set([
   "VIDEO",
 ]);
 const DATA_IMAGE_RE = /^data:image\/(?:gif|jpe?g|png|webp);base64,[a-z0-9+/=\s]+$/i;
+const IMAGE_PROXY_RE = /^\/api\/messages\/[1-9]\d*\/image$/;
 
 function normalizeLink(value) {
   const candidate = String(value || "").trim();
@@ -63,6 +64,33 @@ function normalizeImageSource(value) {
   return null;
 }
 
+function normalizeImageProxyBase(value) {
+  const candidate = String(value || "").trim();
+  return IMAGE_PROXY_RE.test(candidate) ? candidate : "";
+}
+
+function proxyRemoteImage(source, imageProxyBase) {
+  return `${imageProxyBase}?url=${encodeURIComponent(source.value)}`;
+}
+
+function imageDimension(element, name) {
+  const attribute = element.getAttribute(name);
+  const direct = /^\s*(\d+(?:\.\d+)?)\s*(?:px)?\s*$/i.exec(attribute || "");
+  if (direct) {
+    return Number(direct[1]);
+  }
+  const style = element.getAttribute("style") || "";
+  const styled = new RegExp(`(?:^|;)\\s*${name}\\s*:\\s*(\\d+(?:\\.\\d+)?)\\s*(?:px)?(?:;|$)`, "i")
+    .exec(style);
+  return styled ? Number(styled[1]) : null;
+}
+
+function isTrackingPixel(element) {
+  const width = imageDimension(element, "width");
+  const height = imageDimension(element, "height");
+  return width !== null && height !== null && width <= 1 && height <= 1;
+}
+
 function sanitizeCss(value) {
   const css = String(value || "")
     .replace(/@import\s+(?:url\s*\([^)]*\)|[^;]+);?/gi, "")
@@ -72,17 +100,23 @@ function sanitizeCss(value) {
   return /javascript\s*:/i.test(css) ? "" : css;
 }
 
-function sanitizeHtml(value, { allowRemoteImages = false } = {}) {
-  const parsed = new DOMParser().parseFromString(String(value || ""), "text/html");
+function sanitizeHtml(
+  value,
+  { allowRemoteImages = false, imageProxyBase = "" } = {},
+) {
+  const template = document.createElement("template");
+  template.innerHTML = String(value || "");
+  const normalizedImageProxyBase = normalizeImageProxyBase(imageProxyBase);
+  const remoteImagesEnabled = allowRemoteImages && Boolean(normalizedImageProxyBase);
   const imageStats = { blockedRemoteImageCount: 0, remoteImageCount: 0 };
-  const styles = Array.from(parsed.querySelectorAll("style"))
+  const styles = Array.from(template.content.querySelectorAll("style"))
     .map((style) => sanitizeCss(style.textContent))
     .filter(Boolean);
-  parsed.querySelectorAll("style").forEach((style) => style.remove());
-  parsed.querySelectorAll(Array.from(BLOCKED_TAGS, (tag) => tag.toLowerCase()).join(","))
+  template.content.querySelectorAll("style").forEach((style) => style.remove());
+  template.content.querySelectorAll(Array.from(BLOCKED_TAGS, (tag) => tag.toLowerCase()).join(","))
     .forEach((element) => element.remove());
 
-  parsed.body.querySelectorAll("*").forEach((element) => {
+  template.content.querySelectorAll("*").forEach((element) => {
     Array.from(element.attributes).forEach((attribute) => {
       const name = attribute.name.toLowerCase();
       if (
@@ -106,8 +140,13 @@ function sanitizeHtml(value, { allowRemoteImages = false } = {}) {
       if (source?.kind === "remote") {
         imageStats.remoteImageCount += 1;
       }
-      if (source && (source.kind === "embedded" || allowRemoteImages)) {
+      if (source?.kind === "embedded") {
         element.setAttribute("background", source.value);
+      } else if (source?.kind === "remote" && remoteImagesEnabled) {
+        element.setAttribute(
+          "background",
+          proxyRemoteImage(source, normalizedImageProxyBase),
+        );
       } else {
         if (source?.kind === "remote") {
           imageStats.blockedRemoteImageCount += 1;
@@ -146,11 +185,20 @@ function sanitizeHtml(value, { allowRemoteImages = false } = {}) {
 
     if (element.tagName === "IMG") {
       const source = normalizeImageSource(element.getAttribute("src"));
+      if (source?.kind === "remote" && isTrackingPixel(element)) {
+        element.remove();
+        return;
+      }
       if (source?.kind === "remote") {
         imageStats.remoteImageCount += 1;
       }
-      if (source && (source.kind === "embedded" || allowRemoteImages)) {
+      if (source?.kind === "embedded") {
         element.setAttribute("src", source.value);
+      } else if (source?.kind === "remote" && remoteImagesEnabled) {
+        element.setAttribute(
+          "src",
+          proxyRemoteImage(source, normalizedImageProxyBase),
+        );
       } else {
         if (source?.kind === "remote") {
           imageStats.blockedRemoteImageCount += 1;
@@ -163,7 +211,7 @@ function sanitizeHtml(value, { allowRemoteImages = false } = {}) {
   });
 
   const emailStyles = styles.length ? `<style>${styles.join("\n")}</style>` : "";
-  const imagePolicy = allowRemoteImages ? "data: https:" : "data:";
+  const imagePolicy = remoteImagesEnabled ? "data: 'self'" : "data:";
   const html = `<!doctype html>
 <html lang="zh-CN">
   <head>
@@ -189,7 +237,7 @@ function sanitizeHtml(value, { allowRemoteImages = false } = {}) {
       }
     </style>
   </head>
-  <body>${parsed.body.innerHTML}</body>
+  <body>${template.innerHTML}</body>
 </html>`;
   return { ...imageStats, html };
 }
@@ -204,6 +252,7 @@ window.addEventListener("message", (event) => {
   }
   const result = sanitizeHtml(event.data.html, {
     allowRemoteImages: event.data.allowRemoteImages === true,
+    imageProxyBase: event.data.imageProxyBase,
   });
   window.parent.postMessage(
     {

@@ -64,7 +64,7 @@ const COMPOSE_STATEFUL_COMMANDS = new Set([
   "insertUnorderedList",
   "insertOrderedList",
 ]);
-const MESSAGE_VIEWER_URL = "/assets/message-viewer.html?v=2.0.0-41";
+const MESSAGE_VIEWER_URL = "/assets/message-viewer.html?v=2.0.0-42";
 
 const state = {
   view: "dashboard",
@@ -1424,6 +1424,7 @@ function handleMessageDetailViewerMessage(event) {
         type: "ic-veilmail:render-message",
         html: state.currentMessageDetail.body_html,
         allowRemoteImages: state.messageDetailRemoteImages,
+        imageProxyBase: `/api/messages/${encodeURIComponent(state.currentMessageDetail.id)}/image`,
         renderKey: currentMessageDetailRenderKey(),
       },
       "*",
