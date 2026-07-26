@@ -91,6 +91,12 @@ MESSAGE_VIEWER_CSP = (
     "frame-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'; "
     "frame-ancestors 'self'"
 )
+MESSAGE_VIEWER_REMOTE_IMAGE_CSP = (
+    "default-src 'none'; script-src 'self'; style-src 'unsafe-inline'; "
+    "img-src data: https:; font-src data:; connect-src 'none'; media-src 'none'; "
+    "frame-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'; "
+    "frame-ancestors 'self'"
+)
 MAX_GENERATION_COUNT = 50
 MAX_LIST_LIMIT = 500
 MAX_SMTP_RECIPIENTS = 50
@@ -231,7 +237,11 @@ async def security_headers_middleware(request: web.Request, handler):
     response = await handler(request)
     response = _set_security_headers(response)
     if request.path == MESSAGE_VIEWER_PATH:
-        response.headers["Content-Security-Policy"] = MESSAGE_VIEWER_CSP
+        response.headers["Content-Security-Policy"] = (
+            MESSAGE_VIEWER_REMOTE_IMAGE_CSP
+            if request.query.get("remote") == "1"
+            else MESSAGE_VIEWER_CSP
+        )
         response.headers["Cache-Control"] = "no-store"
     return response
 

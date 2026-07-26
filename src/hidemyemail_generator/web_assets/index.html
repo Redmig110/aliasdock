@@ -7,10 +7,10 @@
     <meta name="color-scheme" content="light dark">
     <meta name="theme-color" content="#f4f6f8">
     <title>IC-VeilMail | 本地控制台</title>
-    <link rel="icon" href="/assets/favicon.svg?v=2.0.0-39" type="image/svg+xml">
-    <link rel="stylesheet" href="/assets/app.css?v=2.0.0-39">
+    <link rel="icon" href="/assets/favicon.svg?v=2.0.0-41" type="image/svg+xml">
+    <link rel="stylesheet" href="/assets/app.css?v=2.0.0-41">
     <script src="/assets/vendor/lucide.min.js" defer></script>
-    <script src="/assets/app.js?v=2.0.0-39" defer></script>
+    <script src="/assets/app.js?v=2.0.0-41" defer></script>
   </head>
   <body>
     <a class="skip-link" href="#main-content">跳到主要内容</a>
@@ -633,6 +633,10 @@
           <div class="message-detail-content-header">
             <h3 id="message-detail-body-title">正文</h3>
             <div class="message-detail-content-actions">
+              <button class="button button-secondary message-detail-images-button" id="message-detail-images-button" type="button" title="加载当前邮件中的远程图片；发件方可能获知图片已打开" aria-label="显示当前邮件中的远程图片" aria-pressed="false" hidden>
+                <i data-lucide="image" aria-hidden="true"></i>
+                <span id="message-detail-images-label">显示图片</span>
+              </button>
               <div class="segmented-control message-detail-view-switch" role="group" aria-label="邮件正文显示方式">
                 <button id="message-detail-view-html" type="button" aria-pressed="false">原始排版</button>
                 <button id="message-detail-view-text" type="button" aria-pressed="true">纯文本</button>

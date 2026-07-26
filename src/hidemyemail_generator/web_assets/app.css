@@ -1936,7 +1936,15 @@ code.cell-primary {
 .message-detail-content-actions {
   display: flex;
   align-items: center;
+  justify-content: flex-end;
+  flex-wrap: wrap;
   gap: 8px;
+}
+
+.message-detail-images-button {
+  min-height: 36px;
+  padding: 0 10px;
+  font-size: 11px;
 }
 
 .message-detail-view-switch button {
@@ -2949,7 +2957,7 @@ code.cell-primary {
 
   .message-detail-content-actions {
     align-items: flex-end;
-    flex-direction: column-reverse;
+    flex-direction: row;
   }
 
   #message-detail-html {

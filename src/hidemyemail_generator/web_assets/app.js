@@ -64,7 +64,7 @@ const COMPOSE_STATEFUL_COMMANDS = new Set([
   "insertUnorderedList",
   "insertOrderedList",
 ]);
-const MESSAGE_VIEWER_URL = "/assets/message-viewer.html?v=2.0.0-39";
+const MESSAGE_VIEWER_URL = "/assets/message-viewer.html?v=2.0.0-41";
 
 const state = {
   view: "dashboard",
@@ -86,6 +86,8 @@ const state = {
   messageDetailRequestId: 0,
   currentMessageDetail: null,
   messageDetailMode: "text",
+  messageDetailRemoteImages: false,
+  messageDetailRemoteImageCount: 0,
   selectedMessageIds: new Set(),
   addresses: [],
   messages: [],
@@ -1356,6 +1358,7 @@ function closeMessageDetail() {
   state.messageDetailRequestId += 1;
   state.currentMessageDetail = null;
   state.messageDetailMode = "text";
+  resetMessageDetailRemoteImages();
   clearMessageDetailHtml();
   const dialog = byId("message-detail-dialog");
   if (typeof dialog.close === "function" && dialog.open) {
@@ -1369,24 +1372,75 @@ function clearMessageDetailHtml() {
   byId("message-detail-html").removeAttribute("src");
 }
 
+function currentMessageDetailRenderKey() {
+  const messageId = state.currentMessageDetail?.id || "none";
+  const imageMode = state.messageDetailRemoteImages ? "remote" : "private";
+  return `${messageId}:${imageMode}`;
+}
+
+function renderMessageDetailImageControl() {
+  const button = byId("message-detail-images-button");
+  const showControl = state.messageDetailMode === "html"
+    && state.messageDetailRemoteImageCount > 0;
+  button.hidden = !showControl;
+  button.setAttribute("aria-pressed", String(state.messageDetailRemoteImages));
+  button.setAttribute(
+    "aria-label",
+    state.messageDetailRemoteImages
+      ? "隐藏当前邮件中的远程图片"
+      : "显示当前邮件中的远程图片",
+  );
+  button.title = state.messageDetailRemoteImages
+    ? "隐藏当前邮件中的远程图片"
+    : "加载当前邮件中的远程图片；发件方可能获知图片已打开";
+  setText(
+    "message-detail-images-label",
+    state.messageDetailRemoteImages ? "隐藏图片" : "显示图片",
+    "显示图片",
+  );
+}
+
+function resetMessageDetailRemoteImages() {
+  state.messageDetailRemoteImages = false;
+  state.messageDetailRemoteImageCount = 0;
+  renderMessageDetailImageControl();
+}
+
 function handleMessageDetailViewerMessage(event) {
   const htmlView = byId("message-detail-html");
   if (
     event.source !== htmlView.contentWindow
     || event.origin !== "null"
-    || event.data?.type !== "ic-veilmail:viewer-ready"
-    || state.messageDetailMode !== "html"
-    || !state.currentMessageDetail?.body_html
   ) {
     return;
   }
-  event.source.postMessage(
-    {
-      type: "ic-veilmail:render-message",
-      html: state.currentMessageDetail.body_html,
-    },
-    "*",
-  );
+
+  if (event.data?.type === "ic-veilmail:viewer-ready") {
+    if (state.messageDetailMode !== "html" || !state.currentMessageDetail?.body_html) {
+      return;
+    }
+    event.source.postMessage(
+      {
+        type: "ic-veilmail:render-message",
+        html: state.currentMessageDetail.body_html,
+        allowRemoteImages: state.messageDetailRemoteImages,
+        renderKey: currentMessageDetailRenderKey(),
+      },
+      "*",
+    );
+    return;
+  }
+
+  if (
+    event.data?.type === "ic-veilmail:viewer-rendered"
+    && event.data.renderKey === currentMessageDetailRenderKey()
+  ) {
+    const imageCount = Number(event.data.remoteImageCount);
+    state.messageDetailRemoteImageCount = Number.isFinite(imageCount)
+      ? Math.max(0, imageCount)
+      : 0;
+    renderMessageDetailImageControl();
+  }
 }
 
 function setMessageDetailMode(mode) {
@@ -1404,9 +1458,12 @@ function setMessageDetailMode(mode) {
   textButton.setAttribute("aria-pressed", String(nextMode === "text"));
   htmlView.hidden = nextMode !== "html";
   textView.hidden = nextMode !== "text";
+  renderMessageDetailImageControl();
   clearMessageDetailHtml();
   if (nextMode === "html") {
-    htmlView.src = MESSAGE_VIEWER_URL;
+    htmlView.src = state.messageDetailRemoteImages
+      ? `${MESSAGE_VIEWER_URL}&remote=1`
+      : MESSAGE_VIEWER_URL;
   }
 }
 
@@ -1447,6 +1504,7 @@ function populateMessageDetail(row, { loading = false } = {}) {
     ? "使用原隐藏地址回复"
     : "这封邮件没有可用的隐藏地址回复路由";
   state.currentMessageDetail = loading ? null : row;
+  resetMessageDetailRemoteImages();
   setMessageDetailMode(!loading && row.body_html ? "html" : "text");
 }
 
@@ -3119,7 +3177,19 @@ function bindActions() {
     state.messageDetailRequestId += 1;
     state.currentMessageDetail = null;
     state.messageDetailMode = "text";
+    resetMessageDetailRemoteImages();
     clearMessageDetailHtml();
+  });
+  byId("message-detail-images-button").addEventListener("click", () => {
+    if (state.messageDetailMode !== "html" || state.messageDetailRemoteImageCount < 1) {
+      return;
+    }
+    state.messageDetailRemoteImages = !state.messageDetailRemoteImages;
+    renderMessageDetailImageControl();
+    setMessageDetailMode("html");
+    if (state.messageDetailRemoteImages) {
+      toast("已显示远程图片", "发件方可能获知图片已打开", "info");
+    }
   });
   byId("message-detail-view-html").addEventListener("click", () => {
     setMessageDetailMode("html");

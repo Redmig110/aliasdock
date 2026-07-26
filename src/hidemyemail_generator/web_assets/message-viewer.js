@@ -44,6 +44,25 @@ function normalizeLink(value) {
   }
 }
 
+function normalizeImageSource(value) {
+  const candidate = String(value || "").trim();
+  if (!candidate) {
+    return null;
+  }
+  if (DATA_IMAGE_RE.test(candidate)) {
+    return { kind: "embedded", value: candidate.replace(/\s+/g, "") };
+  }
+  try {
+    const url = new URL(candidate.startsWith("//") ? `https:${candidate}` : candidate);
+    if (url.protocol === "https:") {
+      return { kind: "remote", value: url.href };
+    }
+  } catch (_error) {
+    return null;
+  }
+  return null;
+}
+
 function sanitizeCss(value) {
   const css = String(value || "")
     .replace(/@import\s+(?:url\s*\([^)]*\)|[^;]+);?/gi, "")
@@ -53,8 +72,9 @@ function sanitizeCss(value) {
   return /javascript\s*:/i.test(css) ? "" : css;
 }
 
-function sanitizeHtml(value) {
+function sanitizeHtml(value, { allowRemoteImages = false } = {}) {
   const parsed = new DOMParser().parseFromString(String(value || ""), "text/html");
+  const imageStats = { blockedRemoteImageCount: 0, remoteImageCount: 0 };
   const styles = Array.from(parsed.querySelectorAll("style"))
     .map((style) => sanitizeCss(style.textContent))
     .filter(Boolean);
@@ -69,7 +89,6 @@ function sanitizeHtml(value) {
         name.startsWith("on")
         || [
           "action",
-          "background",
           "formaction",
           "integrity",
           "ping",
@@ -81,6 +100,21 @@ function sanitizeHtml(value) {
         element.removeAttribute(attribute.name);
       }
     });
+
+    if (element.hasAttribute("background")) {
+      const source = normalizeImageSource(element.getAttribute("background"));
+      if (source?.kind === "remote") {
+        imageStats.remoteImageCount += 1;
+      }
+      if (source && (source.kind === "embedded" || allowRemoteImages)) {
+        element.setAttribute("background", source.value);
+      } else {
+        if (source?.kind === "remote") {
+          imageStats.blockedRemoteImageCount += 1;
+        }
+        element.removeAttribute("background");
+      }
+    }
 
     if (element.hasAttribute("style")) {
       const style = sanitizeCss(element.getAttribute("style"));
@@ -111,8 +145,16 @@ function sanitizeHtml(value) {
     }
 
     if (element.tagName === "IMG") {
-      const source = String(element.getAttribute("src") || "").trim();
-      if (!DATA_IMAGE_RE.test(source)) {
+      const source = normalizeImageSource(element.getAttribute("src"));
+      if (source?.kind === "remote") {
+        imageStats.remoteImageCount += 1;
+      }
+      if (source && (source.kind === "embedded" || allowRemoteImages)) {
+        element.setAttribute("src", source.value);
+      } else {
+        if (source?.kind === "remote") {
+          imageStats.blockedRemoteImageCount += 1;
+        }
         element.removeAttribute("src");
       }
     } else if (element.hasAttribute("src")) {
@@ -121,12 +163,13 @@ function sanitizeHtml(value) {
   });
 
   const emailStyles = styles.length ? `<style>${styles.join("\n")}</style>` : "";
-  return `<!doctype html>
+  const imagePolicy = allowRemoteImages ? "data: https:" : "data:";
+  const html = `<!doctype html>
 <html lang="zh-CN">
   <head>
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">
-    <meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src data:; style-src 'unsafe-inline'; font-src data:; base-uri 'none'; form-action 'none'">
+    <meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src ${imagePolicy}; style-src 'unsafe-inline'; font-src data:; base-uri 'none'; form-action 'none'">
     <style>
       html { color-scheme: light; background: #fff; }
       body { box-sizing: border-box; max-width: 100%; margin: 0; padding: 16px; overflow-wrap: anywhere; background: #fff; color: #1f2933; font: 14px/1.55 -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; }
@@ -148,6 +191,7 @@ function sanitizeHtml(value) {
   </head>
   <body>${parsed.body.innerHTML}</body>
 </html>`;
+  return { ...imageStats, html };
 }
 
 window.addEventListener("message", (event) => {
@@ -158,8 +202,20 @@ window.addEventListener("message", (event) => {
   ) {
     return;
   }
+  const result = sanitizeHtml(event.data.html, {
+    allowRemoteImages: event.data.allowRemoteImages === true,
+  });
+  window.parent.postMessage(
+    {
+      type: "ic-veilmail:viewer-rendered",
+      blockedRemoteImageCount: result.blockedRemoteImageCount,
+      remoteImageCount: result.remoteImageCount,
+      renderKey: typeof event.data.renderKey === "string" ? event.data.renderKey : "",
+    },
+    "*",
+  );
   document.open();
-  document.write(sanitizeHtml(event.data.html));
+  document.write(result.html);
   document.close();
 });
 
