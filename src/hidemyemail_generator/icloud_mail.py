@@ -17,6 +17,7 @@ import certifi
 ICLOUD_MAIL_BUILD = "2624Hotfix105"
 ICLOUD_MAIL_TIMEOUT_SECONDS = 30
 ICLOUD_MAIL_RETRIES = 2
+ICLOUD_MAIL_ROUTE_CONCURRENCY = 4
 ICLOUD_MAIL_USER_AGENT = (
     "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
     "AppleWebKit/537.36 (KHTML, like Gecko) "
@@ -61,6 +62,8 @@ class ICloudMailDelivery:
     recipient: str
     message_id: str
     reused_existing: bool
+    relay_address: str = ""
+    owner_address: str = ""
 
 
 def _trusted_icloud_base_url(value: Any, region: str, label: str) -> str:
@@ -395,6 +398,8 @@ class ICloudMailClient:
             recipient=recipient,
             message_id=_result_message_id(data.get("result")),
             reused_existing=sender.reused_existing,
+            relay_address=sender.reply_to_address,
+            owner_address=sender.forward_to_address,
         )
 
 
@@ -418,3 +423,33 @@ async def send_hidden_icloud_message(
             html_body=html_body,
             reply=reply,
         )
+
+
+async def resolve_hidden_icloud_senders(
+    cookie: str,
+    region: str,
+    account_info: dict[str, Any],
+    *,
+    recipients: list[str],
+) -> list[HiddenMailSender]:
+    unique_recipients: dict[str, str] = {}
+    for recipient in recipients:
+        normalized = recipient.strip()
+        if normalized:
+            unique_recipients.setdefault(normalized.casefold(), normalized)
+    if not unique_recipients:
+        return []
+
+    services = discover_icloud_mail_services(account_info, region)
+    semaphore = asyncio.Semaphore(ICLOUD_MAIL_ROUTE_CONCURRENCY)
+    async with ICloudMailClient(cookie, region, services) as client:
+
+        async def resolve(recipient: str) -> HiddenMailSender:
+            async with semaphore:
+                return await client.resolve_hidden_sender(recipient)
+
+        results = await asyncio.gather(
+            *(resolve(recipient) for recipient in unique_recipients.values()),
+            return_exceptions=True,
+        )
+    return [result for result in results if isinstance(result, HiddenMailSender)]

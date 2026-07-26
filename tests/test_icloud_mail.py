@@ -1,12 +1,14 @@
 import unittest
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, patch
 
 from hidemyemail_generator.icloud_mail import (
+    HiddenMailSender,
     ICloudMailClient,
     ICloudMailError,
     ICloudMailServices,
     ICloudReplyContext,
     discover_icloud_mail_services,
+    resolve_hidden_icloud_senders,
 )
 
 
@@ -118,6 +120,8 @@ class ICloudMailClientTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(delivery.sender, "hidden@icloud.com")
         self.assertEqual(delivery.recipient, "recipient@example.com")
+        self.assertEqual(delivery.relay_address, "relay@icloud.com")
+        self.assertEqual(delivery.owner_address, "owner@icloud.com")
         request = self.client._request_json.await_args
         self.assertEqual(
             request.args[:2], ("POST", "https://p50-mailws.icloud.com/wm/message")
@@ -241,6 +245,62 @@ class ICloudMailClientTests(unittest.IsolatedAsyncioTestCase):
             )
 
         self.client._request_json.assert_not_awaited()
+
+    async def test_bulk_route_resolution_reuses_one_client_and_skips_failures(self):
+        routes = [
+            HiddenMailSender(
+                address="first-hidden@icloud.com",
+                forward_to_address="owner@icloud.com",
+                recipient_address="first@example.com",
+                reply_to_address="first-relay@icloud.com",
+                active=True,
+                reused_existing=True,
+            ),
+            ICloudMailError("Route unavailable"),
+            HiddenMailSender(
+                address="second-hidden@icloud.com",
+                forward_to_address="owner@icloud.com",
+                recipient_address="second@example.com",
+                reply_to_address="second-relay@icloud.com",
+                active=True,
+                reused_existing=True,
+            ),
+        ]
+        account_info = {
+            "dsInfo": {"dsid": "123456"},
+            "webservices": {
+                "mail": {"url": "https://p50-mailws.icloud.com"},
+                "premiummailsettings": {"url": "https://p118-maildomainws.icloud.com"},
+            },
+        }
+
+        with patch("hidemyemail_generator.icloud_mail.ICloudMailClient") as client_type:
+            client = client_type.return_value
+            client.__aenter__.return_value = client
+            client.resolve_hidden_sender = AsyncMock(side_effect=routes)
+
+            resolved = await resolve_hidden_icloud_senders(
+                "X-APPLE-WEBAUTH-USER=test",
+                "global",
+                account_info,
+                recipients=[
+                    "first@example.com",
+                    "broken@example.com",
+                    "second@example.com",
+                    "FIRST@example.com",
+                ],
+            )
+
+        self.assertEqual(
+            [route.address for route in resolved],
+            ["first-hidden@icloud.com", "second-hidden@icloud.com"],
+        )
+        client_type.assert_called_once()
+        self.assertEqual(client.resolve_hidden_sender.await_count, 3)
+        self.assertCountEqual(
+            [call.args[0] for call in client.resolve_hidden_sender.await_args_list],
+            ["first@example.com", "broken@example.com", "second@example.com"],
+        )
 
 
 if __name__ == "__main__":

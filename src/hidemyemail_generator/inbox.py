@@ -220,6 +220,25 @@ def init_db(conn: sqlite3.Connection) -> None:
         )
         """
     )
+    route_columns = {
+        row["name"]
+        for row in conn.execute("PRAGMA table_info(hme_outbound_routes)").fetchall()
+    }
+    if route_columns and "owner_address" not in route_columns:
+        conn.execute("DROP TABLE hme_outbound_routes")
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS hme_outbound_routes (
+            owner_address TEXT NOT NULL,
+            relay_address TEXT NOT NULL,
+            hme_address TEXT NOT NULL,
+            recipient TEXT NOT NULL,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL,
+            PRIMARY KEY(owner_address, relay_address)
+        )
+        """
+    )
     message_columns = {
         row["name"] for row in conn.execute("PRAGMA table_info(messages)").fetchall()
     }
@@ -376,6 +395,63 @@ def upsert_address(
         (email, label, state, source, note, now, now, int(force_state)),
     )
     conn.commit()
+
+
+def _validated_route_address(value: str, label: str) -> str:
+    if not isinstance(value, str):
+        raise ValueError(f"{label} must be text")
+    normalized = value.strip().casefold()
+    if len(normalized) > 320 or EMAIL_RE.fullmatch(normalized) is None:
+        raise ValueError(f"{label} is invalid")
+    return normalized
+
+
+def upsert_hme_outbound_route(
+    conn: sqlite3.Connection,
+    owner_address: str,
+    relay_address: str,
+    hme_address: str,
+    recipient: str,
+    *,
+    account_key: str = "",
+    folder: str = "",
+) -> int:
+    owner = _validated_route_address(owner_address, "Route owner address")
+    relay = _validated_route_address(relay_address, "Apple relay address")
+    hidden = _validated_route_address(hme_address, "Hide My Email address")
+    destination = _validated_route_address(recipient, "Route recipient")
+    now = utc_now()
+    reconciled = 0
+    with conn:
+        conn.execute(
+            """
+            INSERT INTO hme_outbound_routes(
+                owner_address, relay_address, hme_address, recipient,
+                created_at, updated_at
+            )
+            VALUES (?, ?, ?, ?, ?, ?)
+            ON CONFLICT(owner_address, relay_address) DO UPDATE SET
+                hme_address = excluded.hme_address,
+                recipient = excluded.recipient,
+                updated_at = excluded.updated_at
+            """,
+            (owner, relay, hidden, destination, now, now),
+        )
+        if account_key and folder:
+            cursor = conn.execute(
+                """
+                UPDATE messages
+                SET hme_address = ?, recipients = ?
+                WHERE LOWER(sender) = ?
+                  AND LOWER(recipients) = ?
+                  AND COALESCE(hme_address, '') = ''
+                  AND account_key = ?
+                  AND folder = ?
+                """,
+                (hidden, destination, owner, relay, account_key, folder),
+            )
+            reconciled = cursor.rowcount
+    return reconciled
 
 
 def update_address_label(
@@ -581,6 +657,18 @@ def find_hme_address(
     recipients = header_addresses(message, recipient_headers)
     if sent_mailbox:
         senders = header_addresses(message, ["From", "Sender", "Resent-From"])
+        for owner_address in senders:
+            for relay_address in recipients:
+                route = conn.execute(
+                    """
+                    SELECT hme_address, recipient
+                    FROM hme_outbound_routes
+                    WHERE owner_address = ? AND relay_address = ?
+                    """,
+                    (owner_address.casefold(), relay_address.casefold()),
+                ).fetchone()
+                if route is not None:
+                    return route["hme_address"], route["recipient"]
         known = {
             row["email"].casefold(): row["source"]
             for row in conn.execute("SELECT email, source FROM addresses").fetchall()

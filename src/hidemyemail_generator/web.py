@@ -18,8 +18,10 @@ from aiohttp import web
 
 from hidemyemail_generator.hidemyemail import HideMyEmail
 from hidemyemail_generator.icloud_mail import (
+    HiddenMailSender,
     ICloudMailError,
     ICloudReplyContext,
+    resolve_hidden_icloud_senders,
     send_hidden_icloud_message,
 )
 from hidemyemail_generator.inbox import (
@@ -54,6 +56,7 @@ from hidemyemail_generator.inbox import (
     sync_inbox,
     update_address_label,
     upsert_address,
+    upsert_hme_outbound_route,
 )
 from hidemyemail_generator.main import (
     DEFAULT_HME_NOTE,
@@ -997,11 +1000,25 @@ async def handle_generate(request: web.Request) -> web.Response:
     )
 
 
-def _persist_icloud_addresses(config: WebConfig, rows: list[dict]) -> int:
+def _persist_icloud_addresses(
+    config: WebConfig,
+    rows: list[dict],
+    mail_routes: list[HiddenMailSender],
+) -> tuple[int, int]:
+    sent_config = None
+    try:
+        inbox_config = load_config(str(config.inbox_config_file))
+        if inbox_config.sent_folder:
+            sent_config = inbox_config.for_folder(inbox_config.sent_folder)
+    except (OSError, UnicodeError, ValueError):
+        pass
     conn = connect_db(str(config.db_file))
     try:
         count = 0
+        routes_matched = 0
         for row in rows:
+            if not isinstance(row, dict):
+                continue
             email = row.get("hme")
             if not email:
                 continue
@@ -1014,7 +1031,20 @@ def _persist_icloud_addresses(config: WebConfig, rows: list[dict]) -> int:
                 note=f"iCloud active={row.get('isActive')}",
             )
             count += 1
-        return count
+        for route in mail_routes:
+            try:
+                routes_matched += upsert_hme_outbound_route(
+                    conn,
+                    route.forward_to_address,
+                    route.reply_to_address,
+                    route.address,
+                    route.recipient_address,
+                    account_key=sent_config.account_key if sent_config else "",
+                    folder=sent_config.folder if sent_config else "",
+                )
+            except ValueError:
+                continue
+        return count, routes_matched
     finally:
         conn.close()
 
@@ -1036,8 +1066,55 @@ async def handle_icloud_sync(request: web.Request) -> web.Response:
     if error:
         raise ApiError(502, error, "icloud_sync_failed")
     rows = result.get("result", {}).get("hmeEmails", [])
-    count = await asyncio.to_thread(_persist_icloud_addresses, config, rows)
-    return _json_ok({"synced": count})
+    mail_routes: list[HiddenMailSender] = []
+    mail_rows = [
+        row
+        for row in rows
+        if isinstance(row, dict)
+        and str(row.get("origin") or "").upper() == "MAIL"
+        and row.get("recipientMailId")
+        and row.get("hme")
+    ]
+    if mail_rows:
+        account_info = await fetch_account_info(str(config.cookie_file), region)
+        if isinstance(account_info, dict) and not account_info.get("error"):
+            expected_routes = {
+                (
+                    str(row["recipientMailId"]).casefold(),
+                    str(row["hme"]).casefold(),
+                )
+                for row in mail_rows
+            }
+            try:
+                resolved_routes = await resolve_hidden_icloud_senders(
+                    cookie,
+                    region,
+                    account_info,
+                    recipients=[str(row["recipientMailId"]) for row in mail_rows],
+                )
+            except ICloudMailError:
+                resolved_routes = []
+            mail_routes.extend(
+                route
+                for route in resolved_routes
+                if (
+                    route.recipient_address.casefold(),
+                    route.address.casefold(),
+                )
+                in expected_routes
+            )
+    count, routes_matched = await asyncio.to_thread(
+        _persist_icloud_addresses,
+        config,
+        rows,
+        mail_routes,
+    )
+    return _json_ok(
+        {
+            "synced": count,
+            "sentRoutesMatched": routes_matched,
+        }
+    )
 
 
 async def handle_account_check(request: web.Request) -> web.Response:
@@ -1736,7 +1813,13 @@ def _read_message_reply_context(config: WebConfig, message_id: int) -> dict | No
         conn.close()
 
 
-def _record_outbound_hidden_address(config: WebConfig, email: str) -> None:
+def _record_outbound_hidden_address(
+    config: WebConfig,
+    email: str,
+    recipient: str = "",
+    relay_address: str = "",
+    owner_address: str = "",
+) -> None:
     conn = connect_db(str(config.db_file))
     try:
         upsert_address(
@@ -1747,6 +1830,23 @@ def _record_outbound_hidden_address(config: WebConfig, email: str) -> None:
             note="Created or reused by iCloud outbound mail",
             force_state=True,
         )
+        if recipient and relay_address and owner_address:
+            sent_config = None
+            try:
+                inbox_config = load_config(str(config.inbox_config_file))
+                if inbox_config.sent_folder:
+                    sent_config = inbox_config.for_folder(inbox_config.sent_folder)
+            except (OSError, UnicodeError, ValueError):
+                pass
+            upsert_hme_outbound_route(
+                conn,
+                owner_address,
+                relay_address,
+                email,
+                recipient,
+                account_key=sent_config.account_key if sent_config else "",
+                folder=sent_config.folder if sent_config else "",
+            )
     finally:
         conn.close()
 
@@ -1919,6 +2019,9 @@ async def handle_icloud_mail_send(request: web.Request) -> web.Response:
             _record_outbound_hidden_address,
             config,
             delivery.sender,
+            delivery.recipient,
+            delivery.relay_address,
+            delivery.owner_address,
         )
         address_recorded = True
     except Exception:

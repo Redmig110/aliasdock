@@ -1345,13 +1345,14 @@ function closeMessageDetail() {
 function populateMessageDetail(row, { loading = false } = {}) {
   const sentMailbox = messageIsSent(row);
   setText("message-detail-title", row.subject || "(无主题)", "(无主题)");
+  setText("message-detail-sender-label", sentMailbox ? "邮件头发件人" : "发件人");
   setText("message-detail-sender", row.sender || "-", "-");
   setText("message-detail-recipients", row.recipients || "-", "-");
-  setText("message-detail-address-label", sentMailbox ? "发件地址" : "隐藏邮箱");
+  setText("message-detail-address-label", sentMailbox ? "隐私发件地址" : "隐藏邮箱");
   setText("message-detail-time-label", sentMailbox ? "发送时间" : "接收时间");
   setText(
     "message-detail-address",
-    sentMailbox ? row.hme_address || row.sender || "-" : row.hme_address || "-",
+    sentMailbox ? row.hme_address || "未识别" : row.hme_address || "-",
     "-",
   );
   setText("message-detail-time", formatFullTime(row.received_at), "-");
@@ -1422,7 +1423,7 @@ function renderMessages() {
   const rows = visibleMessages();
   const sentMailbox = state.mailbox === "sent";
   byId("code-strip").hidden = sentMailbox;
-  setText("message-address-heading", sentMailbox ? "发件地址" : "隐藏邮箱");
+  setText("message-address-heading", sentMailbox ? "发件身份" : "隐藏邮箱");
   setText("message-contact-heading", sentMailbox ? "收件人" : "发件人");
   byId("messages-table").setAttribute(
     "aria-label",
@@ -1467,7 +1468,7 @@ function renderMessages() {
     tableRow.appendChild(makeCell("选择", makeMessageSelection(row)));
     tableRow.appendChild(makeCell("时间", createTextElement("time", "cell-secondary", formatTime(row.received_at))));
     tableRow.appendChild(makeCell(
-      sentMailbox ? "发件地址" : "隐藏邮箱",
+      sentMailbox ? "发件身份" : "隐藏邮箱",
       createTextElement("code", "cell-primary", row.hme_address || row.sender || "-"),
     ));
     tableRow.appendChild(makeCell(
@@ -1601,8 +1602,14 @@ async function handleCloudSync() {
       method: "POST",
       body: { region: state.region },
     }));
-    toast("iCloud 同步完成", `已处理 ${result.synced} 个地址`);
-    await Promise.all([loadStatus(), loadAddresses()]);
+    const matched = Number(result.sentRoutesMatched || 0);
+    toast(
+      "iCloud 同步完成",
+      matched
+        ? `已处理 ${result.synced} 个地址，并识别 ${matched} 封隐私发件邮件`
+        : `已处理 ${result.synced} 个地址`,
+    );
+    await Promise.all([loadStatus(), loadAddresses(), loadMessages()]);
   } catch (_error) {
     // withBusy reports the error.
   }

@@ -24,6 +24,7 @@ from hidemyemail_generator.inbox import (
     sync_inbox,
     update_address_label,
     upsert_address,
+    upsert_hme_outbound_route,
 )
 
 
@@ -489,6 +490,221 @@ class InboxSyncTests(unittest.TestCase):
         self.assertEqual(inserted[0]["hme_address"], "")
         self.assertEqual(inserted[0]["sender"], "person@icloud.com")
         self.assertEqual(inserted[0]["recipients"], "recipient@example.com")
+
+    def test_sent_mailbox_resolves_hidden_identity_from_apple_relay(self):
+        config = InboxConfig(
+            host="imap.mail.me.com",
+            port=993,
+            username="person@icloud.com",
+            password="app-password",
+            folder="Sent Messages",
+            sent_folder="Sent Messages",
+        )
+        message = EmailMessage()
+        message["From"] = "person@icloud.com"
+        message["To"] = "recipient_at_example_com_route@icloud.com"
+        message["Subject"] = "Sent privately"
+        message.set_content("Sent body")
+        mailbox = Mock()
+        mailbox.select.return_value = ("OK", [b"1"])
+        mailbox.response.return_value = ("UIDVALIDITY", [b"42"])
+
+        def uid(command, *args):
+            if command == "search":
+                return "OK", [b"24"]
+            if command == "fetch":
+                return "OK", [(b"message metadata", message.as_bytes()), b")"]
+            raise AssertionError(f"Unexpected UID command: {command}")
+
+        mailbox.uid.side_effect = uid
+        with tempfile.TemporaryDirectory() as tmpdir:
+            db_file = str(Path(tmpdir) / "hidemyemail.db")
+            conn = connect_db(db_file)
+            try:
+                upsert_hme_outbound_route(
+                    conn,
+                    "person@icloud.com",
+                    "recipient_at_example_com_route@icloud.com",
+                    "hidden-alias@icloud.com",
+                    "recipient@example.com",
+                )
+            finally:
+                conn.close()
+            with patch(
+                "hidemyemail_generator.inbox.imaplib.IMAP4_SSL",
+                return_value=mailbox,
+            ):
+                inserted = sync_inbox(config, db_file=db_file, limit=100)
+
+        self.assertEqual(inserted[0]["sender"], "person@icloud.com")
+        self.assertEqual(inserted[0]["hme_address"], "hidden-alias@icloud.com")
+        self.assertEqual(inserted[0]["recipients"], "recipient@example.com")
+
+    def test_hme_route_does_not_cross_owner_boundaries(self):
+        config = InboxConfig(
+            host="imap.mail.me.com",
+            port=993,
+            username="person@icloud.com",
+            password="app-password",
+            folder="Sent Messages",
+            sent_folder="Sent Messages",
+        )
+        with tempfile.TemporaryDirectory() as tmpdir:
+            db_file = str(Path(tmpdir) / "hidemyemail.db")
+            conn = connect_db(db_file)
+            try:
+                upsert_hme_outbound_route(
+                    conn,
+                    "first-owner@icloud.com",
+                    "recipient_route@icloud.com",
+                    "hidden-alias@icloud.com",
+                    "recipient@example.com",
+                )
+                conn.execute(
+                    """
+                    INSERT INTO messages(
+                        account_key, folder, uid, sender, recipients, subject,
+                        received_at, created_at
+                    )
+                    VALUES (?, ?, '31', 'second-owner@icloud.com',
+                            'recipient_route@icloud.com', 'Ordinary sent mail',
+                            '2026-07-25T17:12:38+00:00',
+                            '2026-07-25T17:12:40+00:00')
+                    """,
+                    (config.account_key, config.folder),
+                )
+                conn.commit()
+            finally:
+                conn.close()
+
+            message = EmailMessage()
+            message["From"] = "second-owner@icloud.com"
+            message["To"] = "recipient_route@icloud.com"
+            message["Subject"] = "Ordinary sent mail"
+            message.set_content("Sent body")
+            mailbox = Mock()
+            mailbox.select.return_value = ("OK", [b"1"])
+            mailbox.response.return_value = ("UIDVALIDITY", [b"42"])
+            mailbox.uid.side_effect = [
+                ("OK", [b"31"]),
+                ("OK", [(b"message metadata", message.as_bytes()), b")"]),
+            ]
+            with patch(
+                "hidemyemail_generator.inbox.imaplib.IMAP4_SSL",
+                return_value=mailbox,
+            ):
+                sync_inbox(config, db_file=db_file, limit=100)
+            conn = connect_db(db_file)
+            try:
+                row = conn.execute(
+                    "SELECT hme_address, recipients FROM messages WHERE uid = '31'"
+                ).fetchone()
+            finally:
+                conn.close()
+
+        self.assertFalse(row["hme_address"])
+        self.assertEqual(row["recipients"], "recipient_route@icloud.com")
+
+    def test_route_write_reconciles_an_existing_sent_message(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            conn = connect_db(str(Path(tmpdir) / "hidemyemail.db"))
+            try:
+                conn.execute(
+                    """
+                    INSERT INTO messages(
+                        account_key, folder, uid, sender, recipients, subject,
+                        received_at, created_at
+                    )
+                    VALUES ('sent-account', 'Sent Messages', '41',
+                            'owner@icloud.com', 'recipient_route@icloud.com',
+                            'Already cached', ?, ?)
+                    """,
+                    (
+                        "2026-07-25T17:12:38+00:00",
+                        "2026-07-25T17:12:40+00:00",
+                    ),
+                )
+                conn.commit()
+
+                reconciled = upsert_hme_outbound_route(
+                    conn,
+                    "owner@icloud.com",
+                    "recipient_route@icloud.com",
+                    "hidden-alias@icloud.com",
+                    "recipient@example.com",
+                    account_key="sent-account",
+                    folder="Sent Messages",
+                )
+                row = conn.execute(
+                    "SELECT hme_address, recipients FROM messages WHERE uid = '41'"
+                ).fetchone()
+            finally:
+                conn.close()
+
+        self.assertEqual(reconciled, 1)
+        self.assertEqual(row["hme_address"], "hidden-alias@icloud.com")
+        self.assertEqual(row["recipients"], "recipient@example.com")
+
+    def test_route_write_without_sent_scope_does_not_reconcile_messages(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            conn = connect_db(str(Path(tmpdir) / "hidemyemail.db"))
+            try:
+                for account_key, folder, uid in (
+                    ("sent-account", "Sent Messages", "51"),
+                    ("other-account", "Sent Messages", "52"),
+                    ("sent-account", "INBOX", "53"),
+                ):
+                    conn.execute(
+                        """
+                        INSERT INTO messages(
+                            account_key, folder, uid, sender, recipients, subject,
+                            received_at, created_at
+                        )
+                        VALUES (?, ?, ?, 'owner@icloud.com',
+                                'recipient_route@icloud.com', 'Cached mail', ?, ?)
+                        """,
+                        (
+                            account_key,
+                            folder,
+                            uid,
+                            "2026-07-25T17:12:38+00:00",
+                            "2026-07-25T17:12:40+00:00",
+                        ),
+                    )
+                conn.commit()
+
+                reconciled = upsert_hme_outbound_route(
+                    conn,
+                    "owner@icloud.com",
+                    "recipient_route@icloud.com",
+                    "hidden-alias@icloud.com",
+                    "recipient@example.com",
+                )
+                rows = conn.execute(
+                    """
+                    SELECT uid, hme_address, recipients
+                    FROM messages
+                    ORDER BY uid
+                    """
+                ).fetchall()
+                route = conn.execute(
+                    """
+                    SELECT hme_address, recipient
+                    FROM hme_outbound_routes
+                    WHERE owner_address = 'owner@icloud.com'
+                      AND relay_address = 'recipient_route@icloud.com'
+                    """
+                ).fetchone()
+            finally:
+                conn.close()
+
+        self.assertEqual(reconciled, 0)
+        self.assertTrue(all(not row["hme_address"] for row in rows))
+        self.assertTrue(
+            all(row["recipients"] == "recipient_route@icloud.com" for row in rows)
+        )
+        self.assertEqual(route["hme_address"], "hidden-alias@icloud.com")
+        self.assertEqual(route["recipient"], "recipient@example.com")
 
     def test_sync_hydrates_full_body_for_existing_preview_row(self):
         config = InboxConfig(

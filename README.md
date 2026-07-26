@@ -79,6 +79,8 @@ Configure IMAP in **Settings** to receive forwarded mail. For iCloud Mail, use:
 
 The mail console can switch between **Inbox / Sent**. IMAP IDLE watches only the inbox; **Sync Mail** refreshes both configured folders. The Sent folder is optional: leave it blank to disable the Sent view, or set the provider's actual folder name. Existing iCloud configurations migrate to `Sent Messages` automatically.
 
+Apple stores Hide My Email Sent copies with the primary account and an internal relay address instead of the public hidden sender. IC-VeilMail records that local route when sending and can recover older messages during iCloud address sync from Apple's exact owner, relay, hidden-address, and recipient mapping. Unresolved messages remain unidentified instead of presenting the primary account as a hidden address.
+
 The compose window provides two outbound modes:
 
 - **Hide My Email** uses the saved iCloud Cookie, accepts exactly one recipient, and asks iCloud to create or reuse the recipient-specific hidden sender. The compose UI labels this behavior as **Auto Hide** because Apple does not expose an arbitrary existing-alias selector. After delivery, the sender is recorded locally when possible; a local write failure is reported without retrying the already-sent message. Replies use the Apple relay route stored with the received message and are checked against the original hidden address on the server.

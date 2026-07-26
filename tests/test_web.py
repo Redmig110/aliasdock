@@ -23,7 +23,7 @@ from hidemyemail_generator.inbox import (
     save_config,
     upsert_address,
 )
-from hidemyemail_generator.icloud_mail import ICloudMailDelivery
+from hidemyemail_generator.icloud_mail import HiddenMailSender, ICloudMailDelivery
 from hidemyemail_generator.outbox import (
     SmtpAttachment,
     SmtpDelivery,
@@ -137,7 +137,7 @@ class WebApplicationTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("<strong>IC-VeilMail</strong>", page)
         self.assertIn('data-lucide="cloud"', page)
         self.assertNotIn('data-lucide="shield-check"', page)
-        self.assertIn('/assets/favicon.svg?v=2.0.0-30', page)
+        self.assertIn('/assets/favicon.svg?v=2.0.0-31', page)
         self.assertIn('id="smtp-config-form"', page)
         self.assertIn('id="compose-dialog"', page)
         self.assertIn('id="compose-rich-body"', page)
@@ -151,6 +151,7 @@ class WebApplicationTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("iCloud 自动匹配", page)
         self.assertIn('id="message-detail-reply-button"', page)
         self.assertIn('id="message-detail-address-label"', page)
+        self.assertIn('id="message-detail-sender-label"', page)
         self.assertIn('id="message-detail-time-label"', page)
         self.assertIn("0 / 10 个 · 正文图片 0 · 0 B / 14 MB", page)
         self.assertIn('id="imap-trash-folder"', page)
@@ -160,8 +161,8 @@ class WebApplicationTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn('data-mailbox="sent"', page)
         self.assertIn('id="message-resolution-dialog"', page)
         self.assertIn('id="message-detail-dialog"', page)
-        self.assertIn('/assets/app.css?v=2.0.0-30', page)
-        self.assertIn('/assets/app.js?v=2.0.0-30', page)
+        self.assertIn('/assets/app.css?v=2.0.0-31', page)
+        self.assertIn('/assets/app.js?v=2.0.0-31', page)
         self.assertIn('id="message-search"', page)
         self.assertIn('aria-label="搜索邮件"', page)
         self.assertIn('id="select-all-messages"', page)
@@ -255,6 +256,8 @@ class WebApplicationTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn('addressLoadRequestId', script)
         self.assertIn('邮件已发送，本地记录失败', script)
         self.assertIn('params.set("box", state.mailbox)', script)
+        self.assertIn('sentMailbox ? "隐私发件地址"', script)
+        self.assertNotIn('sentMailbox ? row.hme_address || row.sender', script)
 
     async def test_status_initializes_empty_local_store(self):
         response = await self.client.get("/api/status")
@@ -592,6 +595,8 @@ class WebApplicationTests(unittest.IsolatedAsyncioTestCase):
                         recipient="recipient@example.com",
                         message_id="sent-guid",
                         reused_existing=False,
+                        relay_address="recipient_route@icloud.com",
+                        owner_address="person@icloud.com",
                     )
                 ),
             ) as sender,
@@ -621,6 +626,17 @@ class WebApplicationTests(unittest.IsolatedAsyncioTestCase):
             self.assertIsNotNone(address)
             self.assertEqual(address["state"], "used")
             self.assertEqual(address["source"], "icloud")
+            route = conn.execute(
+                """
+                SELECT hme_address, recipient
+                FROM hme_outbound_routes
+                WHERE owner_address = 'person@icloud.com'
+                  AND relay_address = 'recipient_route@icloud.com'
+                """
+            ).fetchone()
+            self.assertIsNotNone(route)
+            self.assertEqual(route["hme_address"], "hidden@icloud.com")
+            self.assertEqual(route["recipient"], "recipient@example.com")
         finally:
             conn.close()
 
@@ -982,6 +998,86 @@ class WebApplicationTests(unittest.IsolatedAsyncioTestCase):
         payload = await response.json()
         self.assertEqual(response.status, 404)
         self.assertEqual(payload["error"]["code"], "message_not_found")
+
+    async def test_icloud_sync_backfills_sent_hidden_identity(self):
+        active_config = self._save_inbox_config()
+        self.config.cookie_file.write_text(
+            "X-APPLE-WEBAUTH-USER=test; session=private",
+            encoding="utf-8",
+        )
+        conn = connect_db(str(self.config.db_file))
+        try:
+            conn.execute(
+                """
+                INSERT INTO messages(
+                    account_key, folder, uid, sender, recipients, subject,
+                    received_at, created_at
+                )
+                VALUES (?, ?, '44', 'person@example.com',
+                        'recipient_at_example_com_route@icloud.com',
+                        'Sent privately', ?, ?)
+                """,
+                (
+                    active_config.account_key_for(active_config.sent_folder),
+                    active_config.sent_folder,
+                    "2026-07-25T17:12:38+00:00",
+                    "2026-07-25T17:12:40+00:00",
+                ),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+        FakeHideMyEmail.listed_rows = [
+            {
+                "hme": "hidden-alias@icloud.com",
+                "isActive": True,
+                "origin": "MAIL",
+                "recipientMailId": "recipient@example.com",
+                "createTimestamp": 1_784_999_558_052,
+            }
+        ]
+
+        with (
+            patch("hidemyemail_generator.web.HideMyEmail", FakeHideMyEmail),
+            patch(
+                "hidemyemail_generator.web.fetch_account_info",
+                new=AsyncMock(return_value={"validated": True}),
+            ),
+            patch(
+                "hidemyemail_generator.web.resolve_hidden_icloud_senders",
+                new=AsyncMock(
+                    return_value=[
+                        HiddenMailSender(
+                            address="hidden-alias@icloud.com",
+                            forward_to_address="person@example.com",
+                            recipient_address="recipient@example.com",
+                            reply_to_address=(
+                                "recipient_at_example_com_route@icloud.com"
+                            ),
+                            active=True,
+                            reused_existing=True,
+                        )
+                    ]
+                ),
+            ) as route_resolver,
+        ):
+            response = await self.client.post("/api/icloud/sync", json={})
+        synced = await response.json()
+        self.assertEqual(response.status, 200)
+        self.assertEqual(synced["data"]["sentRoutesMatched"], 1)
+        route_resolver.assert_awaited_once()
+
+        response = await self.client.get("/api/messages", params={"box": "sent"})
+        messages = await response.json()
+        self.assertEqual(messages["data"]["items"][0]["sender"], "person@example.com")
+        self.assertEqual(
+            messages["data"]["items"][0]["hme_address"],
+            "hidden-alias@icloud.com",
+        )
+        self.assertEqual(
+            messages["data"]["items"][0]["recipients"],
+            "recipient@example.com",
+        )
 
     async def test_manual_sync_updates_inbox_and_sent_mailboxes(self):
         await self.client.put(
