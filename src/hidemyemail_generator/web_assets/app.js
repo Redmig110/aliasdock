@@ -64,6 +64,7 @@ const COMPOSE_STATEFUL_COMMANDS = new Set([
   "insertUnorderedList",
   "insertOrderedList",
 ]);
+const MESSAGE_VIEWER_URL = "/assets/message-viewer.html?v=2.0.0-39";
 
 const state = {
   view: "dashboard",
@@ -84,6 +85,7 @@ const state = {
   messageLoadError: false,
   messageDetailRequestId: 0,
   currentMessageDetail: null,
+  messageDetailMode: "text",
   selectedMessageIds: new Set(),
   addresses: [],
   messages: [],
@@ -1353,11 +1355,58 @@ function makeMessageActions(row) {
 function closeMessageDetail() {
   state.messageDetailRequestId += 1;
   state.currentMessageDetail = null;
+  state.messageDetailMode = "text";
+  clearMessageDetailHtml();
   const dialog = byId("message-detail-dialog");
   if (typeof dialog.close === "function" && dialog.open) {
     dialog.close();
   } else {
     dialog.removeAttribute("open");
+  }
+}
+
+function clearMessageDetailHtml() {
+  byId("message-detail-html").removeAttribute("src");
+}
+
+function handleMessageDetailViewerMessage(event) {
+  const htmlView = byId("message-detail-html");
+  if (
+    event.source !== htmlView.contentWindow
+    || event.origin !== "null"
+    || event.data?.type !== "ic-veilmail:viewer-ready"
+    || state.messageDetailMode !== "html"
+    || !state.currentMessageDetail?.body_html
+  ) {
+    return;
+  }
+  event.source.postMessage(
+    {
+      type: "ic-veilmail:render-message",
+      html: state.currentMessageDetail.body_html,
+    },
+    "*",
+  );
+}
+
+function setMessageDetailMode(mode) {
+  const detail = state.currentMessageDetail;
+  const hasHtml = Boolean(detail?.body_html?.trim());
+  const nextMode = mode === "html" && hasHtml ? "html" : "text";
+  const htmlView = byId("message-detail-html");
+  const textView = byId("message-detail-body");
+  const htmlButton = byId("message-detail-view-html");
+  const textButton = byId("message-detail-view-text");
+
+  state.messageDetailMode = nextMode;
+  htmlButton.disabled = !hasHtml;
+  htmlButton.setAttribute("aria-pressed", String(nextMode === "html"));
+  textButton.setAttribute("aria-pressed", String(nextMode === "text"));
+  htmlView.hidden = nextMode !== "html";
+  textView.hidden = nextMode !== "text";
+  clearMessageDetailHtml();
+  if (nextMode === "html") {
+    htmlView.src = MESSAGE_VIEWER_URL;
   }
 }
 
@@ -1398,6 +1447,7 @@ function populateMessageDetail(row, { loading = false } = {}) {
     ? "使用原隐藏地址回复"
     : "这封邮件没有可用的隐藏地址回复路由";
   state.currentMessageDetail = loading ? null : row;
+  setMessageDetailMode(!loading && row.body_html ? "html" : "text");
 }
 
 async function openMessageDetail(row) {
@@ -1424,6 +1474,8 @@ async function openMessageDetail(row) {
       return;
     }
     setText("message-detail-body", `正文加载失败：${error.message}`, "正文加载失败");
+    state.currentMessageDetail = null;
+    setMessageDetailMode("text");
     byId("message-detail-copy-body").disabled = true;
     byId("message-detail-note").hidden = true;
     toast("邮件详情加载失败", error.message, "error");
@@ -3065,12 +3117,22 @@ function bindActions() {
   byId("message-detail-close-button").addEventListener("click", closeMessageDetail);
   byId("message-detail-dialog").addEventListener("close", () => {
     state.messageDetailRequestId += 1;
+    state.currentMessageDetail = null;
+    state.messageDetailMode = "text";
+    clearMessageDetailHtml();
   });
+  byId("message-detail-view-html").addEventListener("click", () => {
+    setMessageDetailMode("html");
+  });
+  byId("message-detail-view-text").addEventListener("click", () => {
+    setMessageDetailMode("text");
+  });
+  window.addEventListener("message", handleMessageDetailViewerMessage);
   byId("message-detail-copy-code").addEventListener("click", () => {
     copyText(byId("message-detail-code").textContent, "验证码");
   });
   byId("message-detail-copy-body").addEventListener("click", () => {
-    copyText(byId("message-detail-body").textContent, "邮件正文");
+    copyText(state.currentMessageDetail?.body || "", "邮件正文");
   });
   byId("message-detail-reply-button").addEventListener("click", () => {
     if (state.currentMessageDetail) {

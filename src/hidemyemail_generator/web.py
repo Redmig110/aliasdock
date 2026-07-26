@@ -84,6 +84,13 @@ from hidemyemail_generator.security import secure_private_file
 
 LOGGER = logging.getLogger(__name__)
 STATIC_DIR = Path(__file__).with_name("web_assets")
+MESSAGE_VIEWER_PATH = "/assets/message-viewer.html"
+MESSAGE_VIEWER_CSP = (
+    "default-src 'none'; script-src 'self'; style-src 'unsafe-inline'; "
+    "img-src data:; font-src data:; connect-src 'none'; media-src 'none'; "
+    "frame-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'; "
+    "frame-ancestors 'self'"
+)
 MAX_GENERATION_COUNT = 50
 MAX_LIST_LIMIT = 500
 MAX_SMTP_RECIPIENTS = 50
@@ -209,7 +216,7 @@ def _set_security_headers(response: web.StreamResponse) -> web.StreamResponse:
     response.headers["Content-Security-Policy"] = (
         "default-src 'self'; script-src 'self'; style-src 'self'; "
         "img-src 'self' data:; connect-src 'self'; font-src 'self'; "
-        "base-uri 'none'; frame-ancestors 'none'; form-action 'self'"
+        "frame-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'"
     )
     response.headers["X-Content-Type-Options"] = "nosniff"
     response.headers["Referrer-Policy"] = "no-referrer"
@@ -222,7 +229,11 @@ def _set_security_headers(response: web.StreamResponse) -> web.StreamResponse:
 @web.middleware
 async def security_headers_middleware(request: web.Request, handler):
     response = await handler(request)
-    return _set_security_headers(response)
+    response = _set_security_headers(response)
+    if request.path == MESSAGE_VIEWER_PATH:
+        response.headers["Content-Security-Policy"] = MESSAGE_VIEWER_CSP
+        response.headers["Cache-Control"] = "no-store"
+    return response
 
 
 @web.middleware
@@ -884,8 +895,10 @@ def _read_message_detail(config: WebConfig, message_id: int) -> dict | None:
             return None
         item = dict(row)
         body_text = item.pop("body_text")
+        body_html = item.pop("body_html")
         body_preview = item.pop("body_preview") or ""
         item["body"] = body_text if body_text is not None else body_preview
+        item["body_html"] = body_html or ""
         item["body_complete"] = body_text is not None
         reply_candidates = getaddresses(
             [str(item.get("sender") or ""), str(item.pop("reply_to") or "")]

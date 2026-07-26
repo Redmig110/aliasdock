@@ -220,6 +220,7 @@ def init_db(conn: sqlite3.Connection) -> None:
             code TEXT,
             body_preview TEXT,
             body_text TEXT,
+            body_html TEXT,
             received_at TEXT,
             created_at TEXT NOT NULL,
             UNIQUE(account_key, folder, uid)
@@ -252,6 +253,8 @@ def init_db(conn: sqlite3.Connection) -> None:
         conn.execute("ALTER TABLE messages ADD COLUMN uid_validity TEXT")
     if "body_text" not in message_columns:
         conn.execute("ALTER TABLE messages ADD COLUMN body_text TEXT")
+    if "body_html" not in message_columns:
+        conn.execute("ALTER TABLE messages ADD COLUMN body_html TEXT")
     if "reply_to" not in message_columns:
         conn.execute("ALTER TABLE messages ADD COLUMN reply_to TEXT")
     if "message_id_header" not in message_columns:
@@ -571,7 +574,7 @@ def strip_html(value: str) -> str:
     return html.unescape(value)
 
 
-def get_message_body(message: EmailMessage) -> str:
+def get_message_contents(message: EmailMessage) -> tuple[str, str]:
     plain_parts: list[str] = []
     html_parts: list[str] = []
     if message.is_multipart():
@@ -588,7 +591,7 @@ def get_message_body(message: EmailMessage) -> str:
             if content_type == "text/plain":
                 plain_parts.append(content)
             elif content_type == "text/html":
-                html_parts.append(strip_html(content))
+                html_parts.append(content)
     else:
         try:
             content = message.get_content()
@@ -596,13 +599,19 @@ def get_message_body(message: EmailMessage) -> str:
             content = ""
         if isinstance(content, str):
             if message.get_content_type() == "text/html":
-                html_parts.append(strip_html(content))
+                html_parts.append(content)
             else:
                 plain_parts.append(content)
-    body = "\n".join(part.strip() for part in plain_parts if part.strip())
-    if body:
-        return body
-    return "\n".join(part.strip() for part in html_parts if part.strip())
+    body_html = "\n".join(part.strip() for part in html_parts if part.strip())
+    body_text = "\n".join(part.strip() for part in plain_parts if part.strip())
+    if not body_text and body_html:
+        body_text = strip_html(body_html)
+    return body_text, body_html
+
+
+def get_message_body(message: EmailMessage) -> str:
+    body_text, _ = get_message_contents(message)
+    return body_text
 
 
 def normalize_space(value: str) -> str:
@@ -746,7 +755,7 @@ def message_to_record(
     reply_to = ", ".join(header_addresses(message, ["Reply-To"]))
     message_ids = header_message_ids(message, ["Message-ID"])
     references = header_message_ids(message, ["References"])
-    body = get_message_body(message)
+    body, body_html = get_message_contents(message)
     sent_mailbox = config.folder.casefold() == config.sent_folder.casefold()
     hme_address, recipients = find_hme_address(
         conn,
@@ -774,6 +783,7 @@ def message_to_record(
         "code": code,
         "body_preview": preview,
         "body_text": body,
+        "body_html": body_html,
         "received_at": received_at,
         "created_at": utc_now(),
         "address_state": "used" if sent_mailbox else "unused",
@@ -789,13 +799,14 @@ def insert_message(conn: sqlite3.Connection, record: dict) -> bool:
             INSERT INTO messages(
                 account_key, folder, uid, uid_validity, sender, reply_to,
                 recipients, hme_address, subject, message_id_header,
-                references_header, code, body_preview, body_text, received_at, created_at
+                references_header, code, body_preview, body_text, body_html,
+                received_at, created_at
             )
             VALUES (
                 :account_key, :folder, :uid, :uid_validity, :sender, :reply_to,
                 :recipients, :hme_address, :subject, :message_id_header,
                 :references_header, :code, :body_preview, :body_text,
-                :received_at, :created_at
+                :body_html, :received_at, :created_at
             )
             """,
             record,
@@ -966,7 +977,7 @@ def sync_inbox(
         _remove_missing_messages(conn, config, server_uids)
         existing_rows = conn.execute(
             """
-            SELECT uid, body_text, message_id_header
+            SELECT uid, body_text, body_html, message_id_header
             FROM messages
             WHERE account_key = ? AND folder = ?
             """,
@@ -981,7 +992,9 @@ def sync_inbox(
         incomplete_uids = {
             row["uid"]
             for row in existing_rows
-            if row["body_text"] is None or row["message_id_header"] is None
+            if row["body_text"] is None
+            or row["body_html"] is None
+            or row["message_id_header"] is None
         }
         body_uids = [
             (raw_uid, uid)
@@ -1013,13 +1026,14 @@ def sync_inbox(
                 conn.execute(
                     """
                     UPDATE messages
-                    SET body_text = ?, sender = ?, reply_to = ?, recipients = ?,
+                    SET body_text = ?, body_html = ?, sender = ?, reply_to = ?, recipients = ?,
                         hme_address = ?, subject = ?, message_id_header = ?,
                         references_header = ?, code = ?, received_at = ?
                     WHERE account_key = ? AND folder = ? AND uid = ?
                     """,
                     (
                         record["body_text"],
+                        record["body_html"],
                         record["sender"],
                         record["reply_to"],
                         record["recipients"],
@@ -1777,7 +1791,7 @@ def get_message_detail(
     return conn.execute(
         f"""
         SELECT id, folder, received_at, hme_address, sender, recipients,
-            reply_to, subject, code, body_preview, body_text,
+            reply_to, subject, code, body_preview, body_text, body_html,
             uid, message_id_header, references_header
         FROM messages
         WHERE {' AND '.join(clauses)}

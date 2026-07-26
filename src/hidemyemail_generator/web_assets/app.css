@@ -1805,7 +1805,7 @@ code.cell-primary {
 }
 
 .message-detail-dialog {
-  width: min(780px, calc(100vw - 32px));
+  width: min(900px, calc(100vw - 32px));
   max-height: calc(100vh - 32px);
   overflow: hidden;
 }
@@ -1933,6 +1933,18 @@ code.cell-primary {
   gap: 12px;
 }
 
+.message-detail-content-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.message-detail-view-switch button {
+  min-height: 36px;
+  padding: 0 10px;
+  font-size: 11px;
+}
+
 .message-detail-content h3 {
   margin: 0;
   font-size: 13px;
@@ -1952,6 +1964,17 @@ code.cell-primary {
   line-height: 1.65;
   overflow-wrap: anywhere;
   white-space: pre-wrap;
+}
+
+#message-detail-html {
+  display: block;
+  width: 100%;
+  height: min(52vh, 520px);
+  min-height: 280px;
+  margin-top: 10px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: #fff;
 }
 
 .message-detail-note {
@@ -2918,6 +2941,20 @@ code.cell-primary {
   .message-detail-content {
     padding-right: 15px;
     padding-left: 15px;
+  }
+
+  .message-detail-content-header {
+    align-items: flex-start;
+  }
+
+  .message-detail-content-actions {
+    align-items: flex-end;
+    flex-direction: column-reverse;
+  }
+
+  #message-detail-html {
+    height: min(46dvh, 460px);
+    min-height: 240px;
   }
 
   .message-detail-meta {

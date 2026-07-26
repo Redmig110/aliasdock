@@ -771,6 +771,17 @@ class InboxSyncTests(unittest.TestCase):
         message["To"] = "alias@icloud.com"
         message["Subject"] = "Existing message"
         message.set_content(complete_body)
+        message.add_alternative(
+            """
+            <html>
+              <body>
+                <table><tr><td>Complete message content.</td></tr></table>
+                <a href="https://example.com/finish">Finish</a>
+              </body>
+            </html>
+            """,
+            subtype="html",
+        )
 
         mailbox = Mock()
         mailbox.select.return_value = ("OK", [b"1"])
@@ -814,7 +825,11 @@ class InboxSyncTests(unittest.TestCase):
             conn = connect_db(db_file)
             try:
                 stored = conn.execute(
-                    "SELECT body_preview, body_text FROM messages WHERE uid = '22'"
+                    """
+                    SELECT body_preview, body_text, body_html
+                    FROM messages
+                    WHERE uid = '22'
+                    """
                 ).fetchone()
             finally:
                 conn.close()
@@ -823,6 +838,8 @@ class InboxSyncTests(unittest.TestCase):
         self.assertEqual(stored["body_preview"], "Legacy preview")
         self.assertTrue(stored["body_text"].startswith("First line."))
         self.assertGreater(len(stored["body_text"]), 500)
+        self.assertIn("<table>", stored["body_html"])
+        self.assertIn('href="https://example.com/finish"', stored["body_html"])
         mailbox.uid.assert_any_call("fetch", b"22", "(BODY.PEEK[])")
 
     def test_sync_stores_reply_routing_and_thread_headers(self):

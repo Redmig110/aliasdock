@@ -139,7 +139,7 @@ class WebApplicationTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("<strong>IC-VeilMail</strong>", page)
         self.assertIn('data-lucide="cloud"', page)
         self.assertNotIn('data-lucide="shield-check"', page)
-        self.assertIn('/assets/favicon.svg?v=2.0.0-32', page)
+        self.assertIn('/assets/favicon.svg?v=2.0.0-39', page)
         self.assertIn('id="smtp-config-form"', page)
         self.assertIn('id="compose-dialog"', page)
         self.assertIn('id="compose-rich-body"', page)
@@ -155,6 +155,14 @@ class WebApplicationTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn('id="message-detail-address-label"', page)
         self.assertIn('id="message-detail-sender-label"', page)
         self.assertIn('id="message-detail-time-label"', page)
+        self.assertIn('id="message-detail-view-html"', page)
+        self.assertIn('id="message-detail-view-text"', page)
+        self.assertIn('id="message-detail-html"', page)
+        self.assertIn(
+            'sandbox="allow-scripts allow-popups allow-popups-to-escape-sandbox"',
+            page,
+        )
+        self.assertIn('referrerpolicy="no-referrer"', page)
         self.assertIn("0 / 10 个 · 正文图片 0 · 0 B / 14 MB", page)
         self.assertIn('id="imap-trash-folder"', page)
         self.assertIn('id="imap-sent-folder"', page)
@@ -165,8 +173,8 @@ class WebApplicationTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn('data-mailbox="junk"', page)
         self.assertIn('id="message-resolution-dialog"', page)
         self.assertIn('id="message-detail-dialog"', page)
-        self.assertIn('/assets/app.css?v=2.0.0-32', page)
-        self.assertIn('/assets/app.js?v=2.0.0-32', page)
+        self.assertIn('/assets/app.css?v=2.0.0-39', page)
+        self.assertIn('/assets/app.js?v=2.0.0-39', page)
         self.assertIn('id="message-search"', page)
         self.assertIn('aria-label="搜索邮件"', page)
         self.assertIn('id="select-all-messages"', page)
@@ -262,6 +270,38 @@ class WebApplicationTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn('params.set("box", state.mailbox)', script)
         self.assertIn('sentMailbox ? "隐私发件地址"', script)
         self.assertNotIn('sentMailbox ? row.hme_address || row.sender', script)
+        self.assertIn('MESSAGE_VIEWER_URL', script)
+        self.assertIn('ic-veilmail:viewer-ready', script)
+        self.assertIn('ic-veilmail:render-message', script)
+        self.assertIn('detail?.body_html?.trim()', script)
+
+    async def test_serves_isolated_message_viewer_with_restricted_policy(self):
+        response = await self.client.get("/assets/message-viewer.html")
+
+        self.assertEqual(response.status, 200)
+        policy = response.headers["Content-Security-Policy"]
+        self.assertIn("default-src 'none'", policy)
+        self.assertIn("script-src 'self'", policy)
+        self.assertIn("style-src 'unsafe-inline'", policy)
+        self.assertIn("connect-src 'none'", policy)
+        self.assertIn("frame-src 'none'", policy)
+        self.assertNotIn("script-src 'unsafe-inline'", policy)
+        self.assertEqual(response.headers["Cache-Control"], "no-store")
+        page = await response.text()
+        self.assertIn('/assets/message-viewer.js?v=2.0.0-39', page)
+
+        response = await self.client.get("/assets/message-viewer.js")
+        script = await response.text()
+        self.assertEqual(response.status, 200)
+        self.assertIn('event.source !== window.parent', script)
+        self.assertIn('new DOMParser()', script)
+        self.assertIn('document.write(sanitizeHtml(event.data.html))', script)
+        self.assertIn("default-src 'none'; img-src data:", script)
+        self.assertIn('img:not([src]) { display: none !important; }', script)
+        self.assertIn('@media (max-width: 600px)', script)
+        self.assertIn('body * { box-sizing: border-box !important', script)
+        self.assertIn('overflow-x: auto !important', script)
+        self.assertIn('overflow-wrap: anywhere !important', script)
 
     async def test_status_initializes_empty_local_store(self):
         response = await self.client.get("/api/status")
@@ -461,6 +501,11 @@ class WebApplicationTests(unittest.IsolatedAsyncioTestCase):
     async def test_returns_full_body_only_from_message_detail_endpoint(self):
         active_config = self._save_inbox_config()
         full_body = "First line\n\nSecond line\n<script>alert('blocked')</script>"
+        full_html = (
+            '<html><body><table><tr><td>First line</td></tr></table>'
+            '<a href="https://example.com/finish">Finish</a>'
+            '<script>alert("blocked")</script></body></html>'
+        )
         conn = connect_db(str(self.config.db_file))
         try:
             cursor = conn.execute(
@@ -468,16 +513,18 @@ class WebApplicationTests(unittest.IsolatedAsyncioTestCase):
                 INSERT INTO messages(
                     account_key, folder, uid, uid_validity, sender, reply_to,
                     recipients, hme_address, subject, code, body_preview, body_text,
+                    body_html,
                     received_at, created_at
                 )
                 VALUES (?, 'INBOX', 'detail-1', '42',
                         'sender@example.com', 'relay@icloud.com', 'person@example.com',
                         'alias@icloud.com', 'Complete message', '824913',
-                        'First line Second line', ?, ?, ?)
+                        'First line Second line', ?, ?, ?, ?)
                 """,
                 (
                     active_config.account_key,
                     full_body,
+                    full_html,
                     "2026-07-25T00:01:00+00:00",
                     "2026-07-25T00:01:00+00:00",
                 ),
@@ -511,6 +558,7 @@ class WebApplicationTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertNotIn("body", listed_item)
         self.assertNotIn("body_text", listed_item)
+        self.assertNotIn("body_html", listed_item)
 
         response = await self.client.get("/api/messages", params={"q": "blocked"})
         search_result = await response.json()
@@ -521,6 +569,7 @@ class WebApplicationTests(unittest.IsolatedAsyncioTestCase):
         detail = await response.json()
         self.assertEqual(response.status, 200)
         self.assertEqual(detail["data"]["body"], full_body)
+        self.assertEqual(detail["data"]["body_html"], full_html)
         self.assertTrue(detail["data"]["body_complete"])
         self.assertEqual(detail["data"]["recipients"], "person@example.com")
         self.assertEqual(detail["data"]["reply_recipient"], "sender@example.com")
@@ -528,6 +577,7 @@ class WebApplicationTests(unittest.IsolatedAsyncioTestCase):
         response = await self.client.get(f"/api/messages/{legacy_message_id}")
         legacy_detail = await response.json()
         self.assertEqual(legacy_detail["data"]["body"], "Only the saved preview")
+        self.assertEqual(legacy_detail["data"]["body_html"], "")
         self.assertFalse(legacy_detail["data"]["body_complete"])
 
         response = await self.client.get("/api/messages/9223372036854775807")
