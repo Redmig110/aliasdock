@@ -60,6 +60,7 @@ from hidemyemail_generator.inbox import (
     mark_address,
     mask_account,
     resolve_message_operation,
+    resolve_hme_reply_recipient,
     save_config,
     sync_inbox,
     update_address_label,
@@ -1209,16 +1210,11 @@ def _read_message_detail(config: WebConfig, message_id: int) -> dict | None:
         item["body"] = body_text if body_text is not None else body_preview
         item["body_html"] = body_html or ""
         item["body_complete"] = body_text is not None
-        reply_candidates = getaddresses(
-            [str(item.get("sender") or ""), str(item.pop("reply_to") or "")]
-        )
-        reply_recipient = next(
-            (
-                address.strip()
-                for _, address in reply_candidates
-                if SMTP_ADDRESS_RE.fullmatch(address.strip())
-            ),
-            "",
+        reply_recipient = resolve_hme_reply_recipient(
+            conn,
+            str(item.get("hme_address") or ""),
+            str(item.get("sender") or ""),
+            str(item.pop("reply_to") or ""),
         )
         item["reply_recipient"] = reply_recipient
         item["can_reply_via_hme"] = bool(
@@ -2234,7 +2230,16 @@ def _read_message_reply_context(config: WebConfig, message_id: int) -> dict | No
             message_id,
             account_keys=_configured_account_keys(config),
         )
-        return dict(row) if row is not None else None
+        if row is None:
+            return None
+        item = dict(row)
+        item["reply_recipient"] = resolve_hme_reply_recipient(
+            conn,
+            str(item.get("hme_address") or ""),
+            str(item.get("sender") or ""),
+            str(item.get("reply_to") or ""),
+        )
+        return item
     finally:
         conn.close()
 
@@ -2368,7 +2373,7 @@ async def handle_icloud_mail_send(request: web.Request) -> web.Response:
                 "icloud_reply_unavailable",
             )
         recipient = _single_stored_address(
-            context.get("sender") or context.get("reply_to"),
+            context.get("reply_recipient"),
             label="Reply recipient",
         )
         hidden_sender = _single_stored_address(

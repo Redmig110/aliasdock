@@ -24,6 +24,7 @@ from hidemyemail_generator.inbox import (
     load_config,
     save_config,
     upsert_address,
+    upsert_hme_outbound_route,
 )
 from hidemyemail_generator.icloud_mail import HiddenMailSender, ICloudMailDelivery
 from hidemyemail_generator.outbox import (
@@ -932,6 +933,87 @@ class WebApplicationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(
             call["reply"].references,
             ("<first@example.com>", "<current@example.com>"),
+        )
+
+    async def test_hidden_address_reply_resolves_apple_relay_to_original_recipient(self):
+        active_config = self._save_inbox_config()
+        self.config.cookie_file.write_text(
+            "X-APPLE-WEBAUTH-USER=test; session=private",
+            encoding="utf-8",
+        )
+        relay_address = "marketing_at_example_com_route@icloud.com"
+        conn = connect_db(str(self.config.db_file))
+        try:
+            upsert_hme_outbound_route(
+                conn,
+                "person@example.com",
+                relay_address,
+                "hidden@icloud.com",
+                "marketing@example.com",
+            )
+            cursor = conn.execute(
+                """
+                INSERT INTO messages(
+                    account_key, folder, uid, uid_validity, sender, reply_to,
+                    recipients, hme_address, subject, message_id_header,
+                    body_preview, body_text, created_at
+                )
+                VALUES (?, 'INBOX', 'relay-reply', '42', ?, '', '',
+                        'hidden@icloud.com', 'Re: Original subject',
+                        '<relay-reply@example.com>', 'Original body',
+                        'Original body', ?)
+                """,
+                (
+                    active_config.account_key,
+                    relay_address,
+                    "2026-07-27T08:26:21+00:00",
+                ),
+            )
+            message_id = int(cursor.lastrowid)
+            conn.commit()
+        finally:
+            conn.close()
+
+        detail_response = await self.client.get(f"/api/messages/{message_id}")
+        detail = await detail_response.json()
+        self.assertEqual(detail_response.status, 200)
+        self.assertEqual(detail["data"]["reply_recipient"], "marketing@example.com")
+
+        with (
+            patch(
+                "hidemyemail_generator.web.fetch_account_info",
+                new=AsyncMock(return_value={"validated": True}),
+            ),
+            patch(
+                "hidemyemail_generator.web.send_hidden_icloud_message",
+                new=AsyncMock(
+                    return_value=ICloudMailDelivery(
+                        sender="hidden@icloud.com",
+                        recipient="marketing@example.com",
+                        message_id="sent-guid",
+                        reused_existing=True,
+                    )
+                ),
+            ) as sender,
+        ):
+            response = await self.client.post(
+                "/api/icloud/mail/send",
+                json={
+                    "to": relay_address,
+                    "replyMessageId": message_id,
+                    "subject": "Re: Original subject",
+                    "body": "Reply body",
+                },
+            )
+
+        self.assertEqual(response.status, 200)
+        self.assertEqual(
+            sender.await_args.kwargs["recipient"],
+            "marketing@example.com",
+        )
+        self.assertEqual(
+            sender.await_args.kwargs["reply"].expected_sender,
+            "hidden@icloud.com",
         )
 
     async def test_hidden_address_reply_rejects_cached_message_from_other_account(self):

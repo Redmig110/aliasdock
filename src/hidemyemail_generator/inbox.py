@@ -492,6 +492,36 @@ def upsert_hme_outbound_route(
     return reconciled
 
 
+def resolve_hme_reply_recipient(
+    conn: sqlite3.Connection,
+    hme_address: str,
+    *header_values: str,
+) -> str:
+    candidates: list[str] = []
+    for _, address in getaddresses([str(value or "") for value in header_values]):
+        normalized = address.strip().casefold()
+        if EMAIL_RE.fullmatch(normalized) and normalized not in candidates:
+            candidates.append(normalized)
+
+    hidden = str(hme_address or "").strip().casefold()
+    if EMAIL_RE.fullmatch(hidden):
+        for relay in candidates:
+            routes = conn.execute(
+                """
+                SELECT DISTINCT recipient
+                FROM hme_outbound_routes
+                WHERE hme_address = ? AND relay_address = ?
+                """,
+                (hidden, relay),
+            ).fetchall()
+            if len(routes) == 1:
+                recipient = str(routes[0]["recipient"] or "").strip().casefold()
+                if EMAIL_RE.fullmatch(recipient):
+                    return recipient
+
+    return candidates[0] if candidates else ""
+
+
 def update_address_label(
     conn: sqlite3.Connection,
     email: str,
