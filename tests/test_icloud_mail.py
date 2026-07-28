@@ -1,8 +1,13 @@
+import asyncio
 import unittest
+from urllib.parse import parse_qs, urlsplit
 from unittest.mock import AsyncMock, patch
+
+import aiohttp
 
 from hidemyemail_generator.icloud_mail import (
     HiddenMailSender,
+    ICloudMailAttachment,
     ICloudMailClient,
     ICloudMailError,
     ICloudMailServices,
@@ -10,6 +15,38 @@ from hidemyemail_generator.icloud_mail import (
     discover_icloud_mail_services,
     resolve_hidden_icloud_senders,
 )
+
+
+class _FakeResponse:
+    def __init__(self, status, payload):
+        self.status = status
+        self.payload = payload
+        self.json_calls = 0
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, exc_type, exc_value, traceback):
+        return False
+
+    async def json(self, *, content_type=None):
+        self.json_calls += 1
+        if isinstance(self.payload, Exception):
+            raise self.payload
+        return self.payload
+
+
+class _FakeSession:
+    def __init__(self, *outcomes):
+        self.outcomes = list(outcomes)
+        self.request_calls = []
+
+    def request(self, method, url, **kwargs):
+        self.request_calls.append((method, url, kwargs))
+        outcome = self.outcomes.pop(0)
+        if isinstance(outcome, Exception):
+            raise outcome
+        return outcome
 
 
 class ICloudMailServiceDiscoveryTests(unittest.TestCase):
@@ -63,6 +100,22 @@ class ICloudMailClientTests(unittest.IsolatedAsyncioTestCase):
             self.services,
             client_id="client-id",
         )
+
+    async def test_maps_non_json_auth_failure_before_reading_response_body(self):
+        response = _FakeResponse(401, ValueError("HTML login page"))
+        session = _FakeSession(response)
+        self.client._session = session
+
+        with self.assertRaises(ICloudMailError) as context:
+            await self.client._request_json(
+                "POST",
+                "https://p50-mailws.icloud.com/wm/message",
+                json={"method": "send"},
+            )
+
+        self.assertEqual(context.exception.code, "icloud_session_invalid")
+        self.assertEqual(response.json_calls, 0)
+        self.assertEqual(len(session.request_calls), 1)
 
     async def test_resolves_or_registers_a_hidden_sender_for_recipient(self):
         self.client._request_json = AsyncMock(
@@ -135,6 +188,274 @@ class ICloudMailClientTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(rpc["params"]["body"], "<p>Plain <strong>body</strong></p>")
         self.assertTrue(rpc["params"]["isHME"])
         self.assertEqual(rpc["params"]["attachments"], [])
+        self.assertFalse(request.kwargs["retry_transport_errors"])
+        self.assertEqual(request.kwargs["transport_error_code"], "icloud_send_unknown")
+
+    async def test_does_not_retry_send_when_delivery_result_is_unknown(self):
+        self.client.resolve_hidden_sender = AsyncMock(
+            return_value=self.client._hidden_sender_from_payload(
+                {
+                    "hme": "hidden@icloud.com",
+                    "forwardToEmail": "owner@icloud.com",
+                    "recipientMailId": "recipient@example.com",
+                    "replyToAddress": "relay@icloud.com",
+                    "isActive": True,
+                }
+            )
+        )
+        session = _FakeSession(aiohttp.ClientConnectionError("response lost"))
+        self.client._session = session
+
+        with self.assertRaises(ICloudMailError) as context:
+            await self.client.send_hidden_message(
+                recipient="recipient@example.com",
+                subject="Hello",
+                text_body="Plain body",
+            )
+
+        self.assertEqual(context.exception.code, "icloud_send_unknown")
+        self.assertEqual(len(session.request_calls), 1)
+
+    async def test_uploads_and_sends_hidden_message_attachment(self):
+        self.client.resolve_hidden_sender = AsyncMock(
+            return_value=self.client._hidden_sender_from_payload(
+                {
+                    "hme": "hidden@icloud.com",
+                    "forwardToEmail": "owner@icloud.com",
+                    "recipientMailId": "recipient@example.com",
+                    "replyToAddress": "relay@icloud.com",
+                    "createTimestamp": 42,
+                    "isActive": True,
+                }
+            )
+        )
+        self.client._request_json = AsyncMock(
+            side_effect=[
+                {
+                    "status": 201,
+                    "uid": "upload-uid",
+                    "url": (
+                        "/wm/messagepart/notes%20draft.txt"
+                        "?guid=cachedpart%3Aattachment-guid"
+                    ),
+                    "msgPart": {
+                        "type": "CoreMail.MessagePart",
+                        "guid": "cachedpart:attachment-guid",
+                        "datatype": "text/plain",
+                        "encoding": "base64",
+                        "name": "notes draft.txt",
+                        "filename": "notes draft.txt",
+                        "url": (
+                            "/wm/messagepart/notes%20draft.txt"
+                            "?guid=cachedpart%3Aattachment-guid"
+                        ),
+                        "size": 13,
+                    },
+                },
+                {"jsonrpc": "2.0", "id": "1", "result": {"guid": "sent-1"}},
+            ]
+        )
+
+        with patch(
+            "hidemyemail_generator.icloud_mail.uuid.uuid4",
+            return_value="attachment-id",
+        ):
+            await self.client.send_hidden_message(
+                recipient="recipient@example.com",
+                subject="Hello",
+                text_body="Plain body",
+                attachments=[
+                    ICloudMailAttachment(
+                        filename="notes draft.txt",
+                        content_type="text/plain",
+                        data=b"Release notes",
+                    )
+                ],
+            )
+
+        upload_request, send_request = self.client._request_json.await_args_list
+        upload_url = urlsplit(upload_request.args[1])
+        self.assertEqual(upload_request.args[0], "POST")
+        self.assertEqual(upload_url.path, "/wm/messagepart")
+        self.assertEqual(
+            parse_qs(upload_url.query),
+            {
+                "X-id": ["attachment-id"],
+                "X-type": ["text/plain"],
+                "X-size": ["13"],
+                "X-name": ["notes draft.txt"],
+            },
+        )
+        self.assertEqual(upload_request.kwargs["data"], b"Release notes")
+        self.assertEqual(upload_request.kwargs["timeout"].total, 180)
+        self.assertFalse(upload_request.kwargs["retry_transport_errors"])
+        self.assertEqual(
+            upload_request.kwargs["headers"],
+            {
+                "X-channel": "XHR",
+                "Content-Type": "multipart/form-data",
+                "X-File-Name": "notes%20draft.txt",
+                "X-File-Size": "13",
+            },
+        )
+        attachments = send_request.kwargs["json"]["params"]["attachments"]
+        self.assertEqual(
+            attachments,
+            [
+                {
+                    "guid": "cachedpart:attachment-guid",
+                    "name": "notes draft.txt",
+                    "url": (
+                        "https://p50-mailws.icloud.com/wm/messagepart/notes%20draft.txt"
+                        "?guid=cachedpart%3Aattachment-guid"
+                    ),
+                    "contentID": "cachedpart:attachment-guid",
+                    "size": 13,
+                    "mailDropExpirationDate": None,
+                    "isMailDropThumbnail": False,
+                    "datatype": "text/plain",
+                    "contentDisposition": None,
+                    "related": None,
+                    "mailDropStreamingUrl": None,
+                }
+            ],
+        )
+
+    async def test_rejects_untrusted_attachment_metadata_before_send(self):
+        self.client.resolve_hidden_sender = AsyncMock(
+            return_value=self.client._hidden_sender_from_payload(
+                {
+                    "hme": "hidden@icloud.com",
+                    "forwardToEmail": "owner@icloud.com",
+                    "recipientMailId": "recipient@example.com",
+                    "replyToAddress": "relay@icloud.com",
+                    "createTimestamp": 42,
+                    "isActive": True,
+                }
+            )
+        )
+        self.client._request_json = AsyncMock(
+            return_value={
+                "status": 200,
+                "msgPart": {
+                    "type": "CoreMail.MessagePart",
+                    "guid": "cachedpart:attachment-guid",
+                    "datatype": "text/plain",
+                    "encoding": "base64",
+                    "name": "notes.txt",
+                    "filename": "notes.txt",
+                    "url": "https://attacker.example/attachment",
+                    "size": 4,
+                },
+            }
+        )
+
+        with self.assertRaises(ICloudMailError) as context:
+            await self.client.send_hidden_message(
+                recipient="recipient@example.com",
+                subject="Hello",
+                text_body="Plain body",
+                attachments=[
+                    ICloudMailAttachment(
+                        filename="notes.txt",
+                        content_type="text/plain",
+                        data=b"test",
+                    )
+                ],
+            )
+
+        self.assertEqual(context.exception.code, "icloud_attachment_invalid")
+        self.client._request_json.assert_awaited_once()
+
+    async def test_rejects_attachment_url_for_a_different_cached_part(self):
+        self.client._request_json = AsyncMock(
+            return_value={
+                "status": 200,
+                "uid": "upload-uid",
+                "url": "/wm/messagepart/notes.txt?guid=cachedpart%3Aother-guid",
+                "msgPart": {
+                    "type": "CoreMail.MessagePart",
+                    "guid": "cachedpart:attachment-guid",
+                    "datatype": "text/plain",
+                    "encoding": "base64",
+                    "name": "notes.txt",
+                    "filename": "notes.txt",
+                    "url": "/wm/messagepart/notes.txt?guid=cachedpart%3Aother-guid",
+                    "size": 4,
+                },
+            }
+        )
+
+        with self.assertRaises(ICloudMailError) as context:
+            await self.client.upload_attachment(
+                ICloudMailAttachment(
+                    filename="notes.txt",
+                    content_type="text/plain",
+                    data=b"test",
+                )
+            )
+
+        self.assertEqual(context.exception.code, "icloud_attachment_invalid")
+
+    async def test_bounds_total_attachment_upload_time(self):
+        self.client.resolve_hidden_sender = AsyncMock(
+            return_value=self.client._hidden_sender_from_payload(
+                {
+                    "hme": "hidden@icloud.com",
+                    "forwardToEmail": "owner@icloud.com",
+                    "recipientMailId": "recipient@example.com",
+                    "replyToAddress": "relay@icloud.com",
+                    "isActive": True,
+                }
+            )
+        )
+
+        async def delayed_upload(_attachment):
+            await asyncio.sleep(1)
+
+        self.client.upload_attachment = AsyncMock(side_effect=delayed_upload)
+        with (
+            patch(
+                "hidemyemail_generator.icloud_mail.ICLOUD_ATTACHMENT_BATCH_TIMEOUT_SECONDS",
+                0.001,
+            ),
+            self.assertRaises(ICloudMailError) as context,
+        ):
+            await self.client.send_hidden_message(
+                recipient="recipient@example.com",
+                subject="Hello",
+                text_body="Plain body",
+                attachments=[
+                    ICloudMailAttachment(
+                        filename="notes.txt",
+                        content_type="text/plain",
+                        data=b"test",
+                    )
+                ],
+            )
+
+        self.assertEqual(context.exception.code, "icloud_attachment_timeout")
+
+    async def test_validates_attachment_types_before_resolving_sender(self):
+        self.client.resolve_hidden_sender = AsyncMock()
+
+        with self.assertRaises(ValueError):
+            await self.client.send_hidden_message(
+                recipient="recipient@example.com",
+                subject="Hello",
+                text_body="Plain body",
+                attachments=[object()],
+            )
+
+        self.client.resolve_hidden_sender.assert_not_awaited()
+
+    def test_rejects_attachment_filename_that_cannot_be_encoded_as_utf8(self):
+        with self.assertRaises(ValueError):
+            ICloudMailAttachment(
+                filename="\ud800.txt",
+                content_type="text/plain",
+                data=b"test",
+            )
 
     async def test_rejects_hidden_route_for_a_different_recipient(self):
         self.client._request_json = AsyncMock(

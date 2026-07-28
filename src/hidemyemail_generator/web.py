@@ -26,6 +26,7 @@ from aiohttp import web
 from hidemyemail_generator.hidemyemail import HideMyEmail
 from hidemyemail_generator.icloud_mail import (
     HiddenMailSender,
+    ICloudMailAttachment,
     ICloudMailError,
     ICloudReplyContext,
     resolve_hidden_icloud_sender,
@@ -2589,10 +2590,10 @@ async def handle_icloud_mail_send(request: web.Request) -> web.Response:
     config = request.app[CONFIG_KEY]
     region = _region_from(payload, config)
 
-    if payload.get("attachments") or payload.get("inlineImages"):
+    if payload.get("inlineImages"):
         raise ApiError(
             400,
-            "Hide My Email sending does not support attachments in this client",
+            "Hide My Email sending does not support inline images in this client",
             "hme_attachments_unsupported",
         )
     if payload.get("cc") or payload.get("bcc"):
@@ -2627,6 +2628,19 @@ async def handle_icloud_mail_send(request: web.Request) -> web.Response:
                 "hme_attachments_unsupported",
             )
 
+    parsed_attachments, _ = _smtp_message_files_from_payload(payload, html_body)
+    try:
+        attachments = [
+            ICloudMailAttachment(
+                filename=attachment.filename,
+                content_type=attachment.content_type,
+                data=attachment.data,
+            )
+            for attachment in parsed_attachments
+        ]
+    except ValueError as exc:
+        raise ApiError(400, str(exc), "invalid_attachment") from exc
+
     recipient, reply = await _icloud_mail_target(config, payload)
     cookie = _load_icloud_mail_cookie(config, region)
     expected_sender = _confirmed_hidden_sender(payload)
@@ -2652,6 +2666,7 @@ async def handle_icloud_mail_send(request: web.Request) -> web.Response:
             html_body=html_body,
             expected_sender=expected_sender,
             reply=reply,
+            attachments=attachments,
         )
     except ICloudMailError as exc:
         raise _icloud_mail_api_error(exc) from exc

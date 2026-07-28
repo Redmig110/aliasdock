@@ -1,14 +1,15 @@
 import asyncio
 import html
 import json
+import re
 import ssl
 import time
 import uuid
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from email.utils import format_datetime
-from typing import Any
-from urllib.parse import urlsplit
+from typing import Any, Iterable, TypedDict
+from urllib.parse import parse_qs, quote, urlencode, urlsplit
 
 import aiohttp
 import certifi
@@ -16,6 +17,8 @@ import certifi
 
 ICLOUD_MAIL_BUILD = "2624Hotfix105"
 ICLOUD_MAIL_TIMEOUT_SECONDS = 30
+ICLOUD_ATTACHMENT_TIMEOUT_SECONDS = 180
+ICLOUD_ATTACHMENT_BATCH_TIMEOUT_SECONDS = 300
 ICLOUD_MAIL_RETRIES = 2
 ICLOUD_MAIL_ROUTE_CONCURRENCY = 4
 ICLOUD_MAIL_USER_AGENT = (
@@ -23,12 +26,73 @@ ICLOUD_MAIL_USER_AGENT = (
     "AppleWebKit/537.36 (KHTML, like Gecko) "
     "Chrome/141.0.0.0 Safari/537.36"
 )
+ICLOUD_ATTACHMENT_CONTENT_TYPE_RE = re.compile(
+    r"^[a-z0-9][a-z0-9!#$&^_.+-]{0,126}/[a-z0-9][a-z0-9!#$&^_.+-]{0,126}$",
+    re.IGNORECASE,
+)
 
 
 class ICloudMailError(RuntimeError):
     def __init__(self, message: str, code: str = "icloud_mail_failed") -> None:
         super().__init__(message)
         self.code = code
+
+
+def _validated_attachment_filename(value: Any) -> str:
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError("Attachment filename is required")
+    filename = value.strip()
+    if (
+        len(filename) > 255
+        or filename in {".", ".."}
+        or "/" in filename
+        or "\\" in filename
+        or any(ord(char) < 32 or ord(char) == 127 for char in filename)
+    ):
+        raise ValueError("Attachment filename is invalid")
+    try:
+        filename.encode("utf-8")
+    except UnicodeEncodeError as exc:
+        raise ValueError("Attachment filename is invalid") from exc
+    return filename
+
+
+def _validated_attachment_content_type(value: Any) -> str:
+    if not isinstance(value, str):
+        raise ValueError("Attachment content type is invalid")
+    content_type = value.strip().lower()
+    if not ICLOUD_ATTACHMENT_CONTENT_TYPE_RE.fullmatch(content_type):
+        raise ValueError("Attachment content type is invalid")
+    return content_type
+
+
+@dataclass(frozen=True)
+class ICloudMailAttachment:
+    filename: str
+    content_type: str
+    data: bytes
+
+    def __post_init__(self) -> None:
+        filename = _validated_attachment_filename(self.filename)
+        content_type = _validated_attachment_content_type(self.content_type)
+        if not isinstance(self.data, bytes):
+            raise ValueError("Attachment data must be bytes")
+        object.__setattr__(self, "filename", filename)
+        object.__setattr__(self, "content_type", content_type)
+
+
+class ICloudAttachmentDescriptor(TypedDict):
+    guid: str
+    name: str
+    url: str
+    contentID: str
+    size: int
+    mailDropExpirationDate: None
+    isMailDropThumbnail: bool
+    datatype: str
+    contentDisposition: None
+    related: None
+    mailDropStreamingUrl: None
 
 
 @dataclass(frozen=True)
@@ -215,7 +279,16 @@ class ICloudMailClient:
             await self._session.close()
             self._session = None
 
-    async def _request_json(self, method: str, url: str, **kwargs) -> dict[str, Any]:
+    async def _request_json(
+        self,
+        method: str,
+        url: str,
+        *,
+        retry_transport_errors: bool = True,
+        transport_error_code: str = "icloud_mail_unavailable",
+        transport_error_message: str = "Could not reach iCloud Mail",
+        **kwargs,
+    ) -> dict[str, Any]:
         if self._session is None:
             raise RuntimeError(
                 "ICloudMailClient must be used as an async context manager"
@@ -227,7 +300,8 @@ class ICloudMailClient:
                 ensure_ascii=False,
                 separators=(",", ":"),
             ).encode("utf-8")
-        for attempt in range(ICLOUD_MAIL_RETRIES):
+        attempts = ICLOUD_MAIL_RETRIES if retry_transport_errors else 1
+        for attempt in range(attempts):
             try:
                 async with self._session.request(
                     method,
@@ -235,18 +309,23 @@ class ICloudMailClient:
                     params=self.request_params,
                     **request_kwargs,
                 ) as response:
-                    try:
-                        data = await response.json(content_type=None)
-                    except Exception as exc:
-                        raise ICloudMailError(
-                            "iCloud Mail returned an unreadable response",
-                            "icloud_response_invalid",
-                        ) from exc
                     if response.status in {401, 403, 421}:
                         raise ICloudMailError(
                             "The saved iCloud session is no longer authorized",
                             "icloud_session_invalid",
                         )
+                    try:
+                        data = await response.json(content_type=None)
+                    except Exception as exc:
+                        if response.status >= 400:
+                            raise ICloudMailError(
+                                "iCloud Mail rejected the request",
+                                "icloud_mail_rejected",
+                            ) from exc
+                        raise ICloudMailError(
+                            "iCloud Mail returned an unreadable response",
+                            "icloud_response_invalid",
+                        ) from exc
                     if response.status >= 400:
                         raise ICloudMailError(
                             "iCloud Mail rejected the request",
@@ -261,12 +340,12 @@ class ICloudMailClient:
             except ICloudMailError:
                 raise
             except (aiohttp.ClientError, asyncio.TimeoutError) as exc:
-                if attempt + 1 == ICLOUD_MAIL_RETRIES:
+                if attempt + 1 == attempts:
                     raise ICloudMailError(
-                        "Could not reach iCloud Mail",
-                        "icloud_mail_unavailable",
+                        transport_error_message,
+                        transport_error_code,
                     ) from exc
-        raise ICloudMailError("Could not reach iCloud Mail", "icloud_mail_unavailable")
+        raise ICloudMailError(transport_error_message, transport_error_code)
 
     def _hidden_sender_from_payload(
         self,
@@ -337,6 +416,117 @@ class ICloudMailClient:
             )
         return self._hidden_sender_from_payload(payload, recipient)
 
+    async def upload_attachment(
+        self, attachment: ICloudMailAttachment
+    ) -> ICloudAttachmentDescriptor:
+        if not isinstance(attachment, ICloudMailAttachment):
+            raise ValueError("Attachments must be ICloudMailAttachment instances")
+        attachment_id = str(uuid.uuid4())
+        query = urlencode(
+            {
+                "X-id": attachment_id,
+                "X-type": attachment.content_type,
+                "X-size": len(attachment.data),
+                "X-name": attachment.filename,
+            },
+            quote_via=quote,
+        )
+        data = await self._request_json(
+            "POST",
+            f"{self.services.mail_base_url}/wm/messagepart?{query}",
+            data=attachment.data,
+            headers={
+                "X-channel": "XHR",
+                "Content-Type": "multipart/form-data",
+                "X-File-Name": quote(attachment.filename, safe=""),
+                "X-File-Size": str(len(attachment.data)),
+            },
+            timeout=aiohttp.ClientTimeout(total=ICLOUD_ATTACHMENT_TIMEOUT_SECONDS),
+            retry_transport_errors=False,
+            transport_error_code="icloud_attachment_upload_unknown",
+            transport_error_message=(
+                "iCloud Mail may have received the attachment, but its response was not received"
+            ),
+        )
+        status = data.get("status")
+        if (
+            type(status) not in (int, float)
+            or not isinstance(data.get("uid"), str)
+            or not data["uid"].strip()
+        ):
+            raise ICloudMailError(
+                "iCloud Mail returned invalid attachment metadata",
+                "icloud_attachment_invalid",
+            )
+        part = data.get("msgPart")
+        if not isinstance(part, dict):
+            raise ICloudMailError(
+                "iCloud Mail returned invalid attachment metadata",
+                "icloud_attachment_invalid",
+            )
+
+        guid = str(part.get("guid") or "").strip()
+        try:
+            filename = _validated_attachment_filename(part.get("name"))
+            server_filename = _validated_attachment_filename(part.get("filename"))
+            datatype = _validated_attachment_content_type(part.get("datatype"))
+        except ValueError as exc:
+            raise ICloudMailError(
+                "iCloud Mail returned invalid attachment metadata",
+                "icloud_attachment_invalid",
+            ) from exc
+        encoding = str(part.get("encoding") or "").strip().lower()
+        url_path = str(part.get("url") or "").strip()
+        size = part.get("size")
+        try:
+            parsed_url = urlsplit(url_path)
+            query_values = parse_qs(parsed_url.query, keep_blank_values=True)
+        except (UnicodeError, ValueError) as exc:
+            raise ICloudMailError(
+                "iCloud Mail returned invalid attachment metadata",
+                "icloud_attachment_invalid",
+            ) from exc
+        expected_url_paths = {
+            "/wm/messagepart",
+            f"/wm/messagepart/{quote(filename, safe='')}",
+        }
+        if (
+            part.get("type") != "CoreMail.MessagePart"
+            or server_filename != filename
+            or not guid.startswith("cachedpart:")
+            or len(guid) > 512
+            or any(char in guid for char in "\r\n\x00")
+            or not encoding
+            or type(size) is not int
+            or size != len(attachment.data)
+            or datatype != attachment.content_type
+            or parsed_url.scheme
+            or parsed_url.netloc
+            or parsed_url.path not in expected_url_paths
+            or not parsed_url.query
+            or parsed_url.fragment
+            or query_values.get("guid") != [guid]
+            or data.get("url") != url_path
+        ):
+            raise ICloudMailError(
+                "iCloud Mail returned invalid attachment metadata",
+                "icloud_attachment_invalid",
+            )
+
+        return {
+            "guid": guid,
+            "name": filename,
+            "url": f"{self.services.mail_base_url}{url_path}",
+            "contentID": guid,
+            "size": size,
+            "mailDropExpirationDate": None,
+            "isMailDropThumbnail": False,
+            "datatype": datatype,
+            "contentDisposition": None,
+            "related": None,
+            "mailDropStreamingUrl": None,
+        }
+
     async def send_hidden_message(
         self,
         *,
@@ -346,7 +536,15 @@ class ICloudMailClient:
         html_body: str | None = None,
         expected_sender: str = "",
         reply: ICloudReplyContext | None = None,
+        attachments: Iterable[ICloudMailAttachment] = (),
     ) -> ICloudMailDelivery:
+        attachment_values = list(attachments)
+        if not all(
+            isinstance(attachment, ICloudMailAttachment)
+            for attachment in attachment_values
+        ):
+            raise ValueError("Attachments must be ICloudMailAttachment instances")
+
         sender = await self.resolve_hidden_sender(recipient)
         if expected_sender and sender.address.casefold() != expected_sender.casefold():
             raise ICloudMailError(
@@ -363,6 +561,18 @@ class ICloudMailClient:
                 "icloud_reply_route_mismatch",
             )
 
+        try:
+            async with asyncio.timeout(ICLOUD_ATTACHMENT_BATCH_TIMEOUT_SECONDS):
+                uploaded_attachments = [
+                    await self.upload_attachment(attachment)
+                    for attachment in attachment_values
+                ]
+        except TimeoutError as exc:
+            raise ICloudMailError(
+                "iCloud Mail attachment uploads timed out",
+                "icloud_attachment_timeout",
+            ) from exc
+
         params: dict[str, Any] = {
             "date": format_datetime(datetime.now(timezone.utc)).replace(
                 "+0000", "-0000"
@@ -373,7 +583,7 @@ class ICloudMailClient:
             "subject": subject,
             "textBody": text_body,
             "body": html_body or _plain_text_html(text_body),
-            "attachments": [],
+            "attachments": uploaded_attachments,
             "webmailClientBuild": ICLOUD_MAIL_BUILD,
             "isHME": True,
         }
@@ -395,6 +605,11 @@ class ICloudMailClient:
                 "method": "send",
                 "params": params,
             },
+            retry_transport_errors=False,
+            transport_error_code="icloud_send_unknown",
+            transport_error_message=(
+                "iCloud Mail may have accepted the message, but its response was not received"
+            ),
         )
         if data.get("error"):
             raise ICloudMailError(
@@ -427,6 +642,7 @@ async def send_hidden_icloud_message(
     html_body: str | None = None,
     expected_sender: str = "",
     reply: ICloudReplyContext | None = None,
+    attachments: Iterable[ICloudMailAttachment] = (),
 ) -> ICloudMailDelivery:
     services = discover_icloud_mail_services(account_info, region)
     async with ICloudMailClient(cookie, region, services) as client:
@@ -437,6 +653,7 @@ async def send_hidden_icloud_message(
             html_body=html_body,
             expected_sender=expected_sender,
             reply=reply,
+            attachments=attachments,
         )
 
 

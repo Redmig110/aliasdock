@@ -29,6 +29,7 @@ from hidemyemail_generator.inbox import (
 from hidemyemail_generator.icloud_mail import (
     HiddenMailSender,
     HiddenMailSenderResult,
+    ICloudMailAttachment,
     ICloudMailDelivery,
 )
 from hidemyemail_generator.outbox import (
@@ -162,6 +163,7 @@ class WebApplicationTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("发送时由 Apple 创建或复用", page)
         self.assertIn('id="icloud-send-confirm-dialog"', page)
         self.assertIn('id="icloud-send-confirm-address"', page)
+        self.assertIn('id="icloud-send-confirm-attachments"', page)
         self.assertIn('id="generate-mode-reserve"', page)
         self.assertIn('id="generate-mode-mail-route"', page)
         self.assertIn('id="generate-recipient"', page)
@@ -192,7 +194,7 @@ class WebApplicationTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn('id="message-resolution-dialog"', page)
         self.assertIn('id="message-detail-dialog"', page)
         self.assertIn("/assets/app.css?v=2.0.0-44", page)
-        self.assertIn("/assets/app.js?v=2.0.0-44", page)
+        self.assertIn("/assets/app.js?v=2.0.0-45", page)
         self.assertIn('id="message-search"', page)
         self.assertIn('aria-label="搜索邮件"', page)
         self.assertIn('id="select-all-messages"', page)
@@ -280,6 +282,17 @@ class WebApplicationTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("handleComposeEditorPaste", script)
         self.assertIn("handleComposeEditorDrop", script)
         self.assertIn("body.inlineImages = inlineImages", script)
+        self.assertIn(
+            "body.attachments = await serializeComposeAttachments(attachmentFiles)",
+            script,
+        )
+        self.assertIn("state.composeInlineImageReads", script)
+        self.assertIn("attachmentsUnchanged", script)
+        self.assertIn(
+            '{ attachmentFiles: attachments, transport: "icloud", preview }',
+            script,
+        )
+        self.assertIn("remove.disabled = state.smtpSending", script)
         self.assertIn("result.reusedExistingAddress", script)
         self.assertIn("loadAddresses().catch", script)
         self.assertIn("statusLoadRequestId", script)
@@ -1249,25 +1262,59 @@ class WebApplicationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(response.status, 400)
         self.assertEqual(payload["error"]["code"], "hme_single_recipient")
 
-    async def test_hidden_address_send_rejects_attachments_instead_of_dropping_them(
+    async def test_hidden_address_send_accepts_attachments_and_rejects_inline_images(
         self,
     ):
         self.config.cookie_file.write_text(
             "X-APPLE-WEBAUTH-USER=test",
             encoding="utf-8",
         )
-        response = await self.client.post(
-            "/api/icloud/mail/send",
-            json={
-                "to": "recipient@example.com",
-                "subject": "Hello",
-                "body": "Hi",
-                "attachments": [{"name": "notes.txt", "data": "dGVzdA=="}],
-            },
-        )
+        with (
+            patch(
+                "hidemyemail_generator.web.fetch_account_info",
+                new=AsyncMock(return_value={"validated": True}),
+            ),
+            patch(
+                "hidemyemail_generator.web.send_hidden_icloud_message",
+                new=AsyncMock(
+                    return_value=ICloudMailDelivery(
+                        sender="hidden@icloud.com",
+                        recipient="recipient@example.com",
+                        message_id="sent-guid",
+                        reused_existing=True,
+                    )
+                ),
+            ) as sender,
+        ):
+            response = await self.client.post(
+                "/api/icloud/mail/send",
+                json={
+                    "to": "recipient@example.com",
+                    "subject": "Hello",
+                    "body": "Hi",
+                    "expectedSender": "hidden@icloud.com",
+                    "attachments": [
+                        {
+                            "name": "notes.txt",
+                            "type": "text/plain",
+                            "data": "dGVzdA==",
+                        }
+                    ],
+                },
+            )
         payload = await response.json()
-        self.assertEqual(response.status, 400)
-        self.assertEqual(payload["error"]["code"], "hme_attachments_unsupported")
+        self.assertEqual(response.status, 200)
+        self.assertTrue(payload["ok"])
+        self.assertEqual(
+            sender.await_args.kwargs["attachments"],
+            [
+                ICloudMailAttachment(
+                    filename="notes.txt",
+                    content_type="text/plain",
+                    data=b"test",
+                )
+            ],
+        )
 
         response = await self.client.post(
             "/api/icloud/mail/send",
@@ -1281,6 +1328,37 @@ class WebApplicationTests(unittest.IsolatedAsyncioTestCase):
         payload = await response.json()
         self.assertEqual(response.status, 400)
         self.assertEqual(payload["error"]["code"], "hme_attachments_unsupported")
+
+    async def test_hidden_address_send_rejects_invalid_attachment_before_icloud(self):
+        self.config.cookie_file.write_text(
+            "X-APPLE-WEBAUTH-USER=test",
+            encoding="utf-8",
+        )
+        with patch(
+            "hidemyemail_generator.web.fetch_account_info",
+            new=AsyncMock(),
+        ) as account_fetch:
+            response = await self.client.post(
+                "/api/icloud/mail/send",
+                json={
+                    "to": "recipient@example.com",
+                    "subject": "Hello",
+                    "body": "Hi",
+                    "expectedSender": "hidden@icloud.com",
+                    "attachments": [
+                        {
+                            "name": "notes.txt",
+                            "type": "text/plain",
+                            "data": "not-base64!",
+                        }
+                    ],
+                },
+            )
+
+        payload = await response.json()
+        self.assertEqual(response.status, 400)
+        self.assertEqual(payload["error"]["code"], "invalid_attachment")
+        account_fetch.assert_not_awaited()
 
     async def test_inbox_config_response_masks_password_and_account(self):
         response = await self.client.put(

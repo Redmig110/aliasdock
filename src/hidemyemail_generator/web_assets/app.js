@@ -119,6 +119,8 @@ const state = {
   composeMode: "text",
   composeAttachments: [],
   composeInlineImages: [],
+  composeInlineImageReads: 0,
+  composeResourceGeneration: 0,
   composeSelectionRange: null,
   composePendingIcloudSend: null,
 };
@@ -2109,12 +2111,15 @@ function setComposeTransport(transport, { force = false } = {}) {
   if (
     transport === "icloud"
     && !force
-    && (state.composeAttachments.length || state.composeInlineImages.length)
+    && (state.composeInlineImages.length || state.composeInlineImageReads)
   ) {
-    toast("无法切换发件通道", "请先移除附件和正文图片", "error");
+    toast("无法切换发件通道", "请等待正文图片读取完成并移除图片", "error");
     return false;
   }
 
+  if (state.composeTransport !== transport) {
+    state.composeResourceGeneration += 1;
+  }
   state.composeTransport = transport;
   const hiddenMode = transport === "icloud";
   const replyLocked = Boolean(state.composeReplyMessageId);
@@ -2133,7 +2138,7 @@ function setComposeTransport(transport, { force = false } = {}) {
   byId("compose-copy-fields").hidden = hiddenMode;
   byId("smtp-cc").disabled = state.smtpSending || hiddenMode;
   byId("smtp-bcc").disabled = state.smtpSending || hiddenMode;
-  byId("compose-attachments").hidden = hiddenMode;
+  byId("compose-attachments").hidden = false;
   byId("compose-inline-image-button").hidden = hiddenMode;
   byId("compose-inline-image-input").disabled = state.smtpSending || hiddenMode;
   byId("smtp-to").readOnly = replyLocked;
@@ -2150,6 +2155,7 @@ function setComposeTransport(transport, { force = false } = {}) {
       : state.smtpConfig?.account,
     hiddenMode ? "发送时由 Apple 创建或复用" : "未配置",
   );
+  renderComposeAttachments();
   return true;
 }
 
@@ -2253,9 +2259,12 @@ function composeResourceBytes() {
 function renderComposeAttachments() {
   const files = state.composeAttachments;
   const resourceCount = files.length + state.composeInlineImages.length;
+  const hiddenMode = state.composeTransport === "icloud";
   setText(
     "compose-attachment-summary",
-    `${resourceCount} / ${COMPOSE_ATTACHMENT_LIMITS.count} 个 · 正文图片 ${state.composeInlineImages.length} · ${formatComposeBytes(composeResourceBytes())} / ${formatComposeBytes(COMPOSE_ATTACHMENT_LIMITS.totalBytes)}`,
+    hiddenMode
+      ? `${files.length} / ${COMPOSE_ATTACHMENT_LIMITS.count} 个 · ${formatComposeBytes(composeResourceBytes())} / ${formatComposeBytes(COMPOSE_ATTACHMENT_LIMITS.totalBytes)}`
+      : `${resourceCount} / ${COMPOSE_ATTACHMENT_LIMITS.count} 个 · 正文图片 ${state.composeInlineImages.length} · ${formatComposeBytes(composeResourceBytes())} / ${formatComposeBytes(COMPOSE_ATTACHMENT_LIMITS.totalBytes)}`,
   );
 
   const list = byId("compose-attachment-list");
@@ -2283,6 +2292,7 @@ function renderComposeAttachments() {
     remove.dataset.attachmentIndex = String(index);
     remove.title = `移除 ${file.name}`;
     remove.setAttribute("aria-label", `移除附件 ${file.name}`);
+    remove.disabled = state.smtpSending;
     remove.append(makeIcon("x"));
     item.append(icon, details, remove);
     list.append(item);
@@ -2291,6 +2301,9 @@ function renderComposeAttachments() {
 }
 
 function addComposeAttachments(selectedFiles) {
+  if (state.smtpSending) {
+    return;
+  }
   const knownFiles = new Set(composeResourceFiles().map(composeAttachmentKey));
   let totalBytes = composeResourceBytes();
   let rejection = "";
@@ -2326,6 +2339,10 @@ function addComposeAttachments(selectedFiles) {
 }
 
 function handleComposeAttachmentInput(event) {
+  if (state.smtpSending) {
+    event.target.value = "";
+    return;
+  }
   addComposeAttachments(Array.from(event.target.files || []));
   event.target.value = "";
 }
@@ -2368,8 +2385,8 @@ async function readFileAsBase64(file) {
   return dataUrl.slice(separator + 1);
 }
 
-async function serializeComposeAttachments() {
-  return Promise.all(state.composeAttachments.map(async (file) => ({
+async function serializeComposeAttachments(files = state.composeAttachments) {
+  return Promise.all(files.map(async (file) => ({
     name: file.name,
     type: file.type || "application/octet-stream",
     data: await readFileAsBase64(file),
@@ -2510,52 +2527,69 @@ function convertComposeInlineImagesToAttachments() {
 }
 
 async function addComposeInlineImages(selectedFiles) {
+  if (state.smtpSending || state.composeTransport !== "smtp") {
+    return;
+  }
+  const generation = state.composeResourceGeneration;
+  state.composeInlineImageReads += 1;
   const knownFiles = new Set(composeResourceFiles().map(composeAttachmentKey));
   let totalBytes = composeResourceBytes();
   let rejection = "";
 
-  for (const file of selectedFiles) {
-    const contentType = String(file.type || "").toLowerCase();
-    if (!COMPOSE_INLINE_IMAGE_TYPES.has(contentType)) {
-      rejection ||= `${file.name} 不是受支持的正文图片`;
-      continue;
-    }
-    if (knownFiles.has(composeAttachmentKey(file))) {
-      continue;
-    }
-    if (
-      state.composeAttachments.length + state.composeInlineImages.length
-      >= COMPOSE_ATTACHMENT_LIMITS.count
-    ) {
-      rejection = `每封邮件最多添加 ${COMPOSE_ATTACHMENT_LIMITS.count} 个文件`;
-      break;
-    }
-    if (file.size > COMPOSE_ATTACHMENT_LIMITS.perFileBytes) {
-      rejection ||= `${file.name} 超过 ${formatComposeBytes(COMPOSE_ATTACHMENT_LIMITS.perFileBytes)} 单文件限制`;
-      continue;
-    }
-    if (totalBytes + file.size > COMPOSE_ATTACHMENT_LIMITS.totalBytes) {
-      rejection = `附件与正文图片总大小不能超过 ${formatComposeBytes(COMPOSE_ATTACHMENT_LIMITS.totalBytes)}`;
-      break;
-    }
+  try {
+    for (const file of selectedFiles) {
+      const contentType = String(file.type || "").toLowerCase();
+      if (!COMPOSE_INLINE_IMAGE_TYPES.has(contentType)) {
+        rejection ||= `${file.name} 不是受支持的正文图片`;
+        continue;
+      }
+      if (knownFiles.has(composeAttachmentKey(file))) {
+        continue;
+      }
+      if (
+        state.composeAttachments.length + state.composeInlineImages.length
+        >= COMPOSE_ATTACHMENT_LIMITS.count
+      ) {
+        rejection = `每封邮件最多添加 ${COMPOSE_ATTACHMENT_LIMITS.count} 个文件`;
+        break;
+      }
+      if (file.size > COMPOSE_ATTACHMENT_LIMITS.perFileBytes) {
+        rejection ||= `${file.name} 超过 ${formatComposeBytes(COMPOSE_ATTACHMENT_LIMITS.perFileBytes)} 单文件限制`;
+        continue;
+      }
+      if (totalBytes + file.size > COMPOSE_ATTACHMENT_LIMITS.totalBytes) {
+        rejection = `附件与正文图片总大小不能超过 ${formatComposeBytes(COMPOSE_ATTACHMENT_LIMITS.totalBytes)}`;
+        break;
+      }
 
-    let previewUrl;
-    try {
-      previewUrl = await readFileAsDataUrl(file);
-    } catch (error) {
-      rejection ||= error.message;
-      continue;
+      let previewUrl;
+      try {
+        previewUrl = await readFileAsDataUrl(file);
+      } catch (error) {
+        rejection ||= error.message;
+        continue;
+      }
+      if (
+        state.smtpSending
+        || generation !== state.composeResourceGeneration
+        || state.composeTransport !== "smtp"
+        || state.composeMode !== "html"
+      ) {
+        return;
+      }
+      const image = {
+        base64Data: previewUrl.slice(previewUrl.indexOf(",") + 1),
+        contentId: createComposeContentId(),
+        file,
+        previewUrl,
+      };
+      state.composeInlineImages.push(image);
+      knownFiles.add(composeAttachmentKey(file));
+      totalBytes += file.size;
+      insertComposeInlineImage(image);
     }
-    const image = {
-      base64Data: previewUrl.slice(previewUrl.indexOf(",") + 1),
-      contentId: createComposeContentId(),
-      file,
-      previewUrl,
-    };
-    state.composeInlineImages.push(image);
-    knownFiles.add(composeAttachmentKey(file));
-    totalBytes += file.size;
-    insertComposeInlineImage(image);
+  } finally {
+    state.composeInlineImageReads = Math.max(0, state.composeInlineImageReads - 1);
   }
 
   renderComposeAttachments();
@@ -2567,6 +2601,9 @@ async function addComposeInlineImages(selectedFiles) {
 function handleComposeInlineImageInput(event) {
   const files = Array.from(event.target.files || []);
   event.target.value = "";
+  if (state.smtpSending) {
+    return;
+  }
   void addComposeInlineImages(files);
 }
 
@@ -2581,12 +2618,20 @@ function handleComposeInlineImageRemove(event) {
 
 function handleComposeEditorPaste(event) {
   const files = Array.from(event.clipboardData?.files || []);
-  if (!files.some((file) => file.type.startsWith("image/"))) {
+  const images = files.filter((file) => file.type.startsWith("image/"));
+  if (!images.length) {
     return;
   }
   event.preventDefault();
+  if (state.smtpSending) {
+    return;
+  }
+  if (state.composeTransport === "icloud") {
+    addComposeAttachments(images);
+    return;
+  }
   saveComposeSelection();
-  void addComposeInlineImages(files);
+  void addComposeInlineImages(images);
 }
 
 function handleComposeEditorDragOver(event) {
@@ -2594,6 +2639,10 @@ function handleComposeEditorDragOver(event) {
     return;
   }
   event.preventDefault();
+  if (state.smtpSending) {
+    event.dataTransfer.dropEffect = "none";
+    return;
+  }
   event.dataTransfer.dropEffect = "copy";
   byId("compose-rich-body").classList.add("is-dragging");
 }
@@ -2613,6 +2662,13 @@ function handleComposeEditorDrop(event) {
   event.preventDefault();
   const editor = byId("compose-rich-body");
   editor.classList.remove("is-dragging");
+  if (state.smtpSending) {
+    return;
+  }
+  if (state.composeTransport === "icloud") {
+    addComposeAttachments(files);
+    return;
+  }
   const range = document.caretRangeFromPoint?.(event.clientX, event.clientY);
   if (range && editor.contains(range.commonAncestorContainer)) {
     state.composeSelectionRange = range.cloneRange();
@@ -2748,6 +2804,7 @@ function setComposeMode(mode, { sync = true } = {}) {
   const textarea = byId("smtp-body");
   const editor = byId("compose-rich-body");
   if (sync && previousMode !== mode) {
+    state.composeResourceGeneration += 1;
     if (mode === "html") {
       editor.innerHTML = plainTextToComposeHtml(textarea.value);
     } else {
@@ -2797,6 +2854,7 @@ function executeComposeCommand(button) {
 }
 
 function resetComposeForm() {
+  state.composeResourceGeneration += 1;
   closeIcloudSendConfirmation();
   byId("compose-form").reset();
   releaseComposeInlineImages();
@@ -2927,6 +2985,7 @@ function clearIcloudSendConfirmation() {
   state.composePendingIcloudSend = null;
   setText("icloud-send-confirm-address", "-", "-");
   setText("icloud-send-confirm-recipient", "-", "-");
+  setText("icloud-send-confirm-attachments", "无", "无");
   setText("icloud-send-route-state", "Apple 已匹配发件地址");
 }
 
@@ -2942,10 +3001,16 @@ function closeIcloudSendConfirmation() {
   clearIcloudSendConfirmation();
 }
 
-function showIcloudSendConfirmation(body, preview) {
-  state.composePendingIcloudSend = { body, preview };
+function showIcloudSendConfirmation(body, preview, attachmentFiles) {
+  const attachments = [...attachmentFiles];
+  state.composePendingIcloudSend = { attachments, body, preview };
   setText("icloud-send-confirm-address", preview.sender, "-");
   setText("icloud-send-confirm-recipient", preview.recipient, "-");
+  const attachmentBytes = attachments.reduce((total, file) => total + file.size, 0);
+  const attachmentSummary = attachments.length
+    ? `${attachments.length} 个 · ${formatComposeBytes(attachmentBytes)}`
+    : "无";
+  setText("icloud-send-confirm-attachments", attachmentSummary, "无");
   setText(
     "icloud-send-route-state",
     preview.reusedExistingAddress
@@ -2959,7 +3024,7 @@ function showIcloudSendConfirmation(body, preview) {
     return;
   }
   const confirmed = window.confirm(
-    `隐藏发件地址：${preview.sender}\n收件人：${preview.recipient}\n\n确认发送？`,
+    `隐藏发件地址：${preview.sender}\n收件人：${preview.recipient}\n附件：${attachmentSummary}\n\n确认发送？`,
   );
   if (confirmed) {
     handleIcloudSendConfirmation(new Event("submit"));
@@ -2968,7 +3033,7 @@ function showIcloudSendConfirmation(body, preview) {
   }
 }
 
-async function previewIcloudSend(body) {
+async function previewIcloudSend(body, attachmentFiles) {
   const requestId = ++state.smtpSendRequestId;
   let preview;
   setComposeSending(true);
@@ -2992,7 +3057,7 @@ async function previewIcloudSend(body) {
   if (requestId !== state.smtpSendRequestId) {
     return false;
   }
-  showIcloudSendConfirmation(body, preview);
+  showIcloudSendConfirmation(body, preview, attachmentFiles);
   return true;
 }
 
@@ -3070,18 +3135,18 @@ function scheduleOutboundMailboxSync() {
   queueOutboundMailboxSync(requestId, 0, OUTBOUND_SYNC_RETRY_DELAYS[0]);
 }
 
-async function submitComposeMessage(body, { transport, preview = null }) {
+async function submitComposeMessage(
+  body,
+  { attachmentFiles = state.composeAttachments, transport, preview = null },
+) {
   const requestId = ++state.smtpSendRequestId;
   let result;
   setComposeSending(true);
   try {
+    body.attachments = await serializeComposeAttachments(attachmentFiles);
     if (transport === "smtp") {
       const richMode = state.composeMode === "html";
-      const [attachments, inlineImages] = await Promise.all([
-        serializeComposeAttachments(),
-        richMode ? serializeComposeInlineImages() : Promise.resolve([]),
-      ]);
-      body.attachments = attachments;
+      const inlineImages = richMode ? await serializeComposeInlineImages() : [];
       if (richMode) {
         body.inlineImages = inlineImages;
       }
@@ -3154,24 +3219,39 @@ async function handleIcloudSendConfirmation(event) {
   if (state.smtpSending || !state.composePendingIcloudSend) {
     return;
   }
-  const { body, preview } = state.composePendingIcloudSend;
+  const { attachments, body, preview } = state.composePendingIcloudSend;
+  const attachmentsUnchanged = attachments.length === state.composeAttachments.length
+    && attachments.every((file, index) => file === state.composeAttachments[index]);
+  if (
+    state.composeInlineImageReads
+    || state.composeInlineImages.length
+    || !attachmentsUnchanged
+  ) {
+    closeIcloudSendConfirmation();
+    toast("邮件内容已变化", "请移除正文图片并重新确认附件", "error");
+    return;
+  }
   await submitComposeMessage(
     { ...body, expectedSender: preview.sender },
-    { transport: "icloud", preview },
+    { attachmentFiles: attachments, transport: "icloud", preview },
   );
 }
 
 async function handleComposeSend(event) {
   event.preventDefault();
+  if (state.composeInlineImageReads) {
+    toast("图片仍在处理中", "读取完成后再发送", "error");
+    return;
+  }
   const richMode = state.composeMode === "html";
   if (richMode) {
     reconcileComposeInlineImages();
   }
   if (
     state.composeTransport === "icloud"
-    && (state.composeAttachments.length || state.composeInlineImages.length)
+    && state.composeInlineImages.length
   ) {
-    toast("隐藏地址暂不支持图片或附件", "移除文件后再发送，或改用 SMTP", "error");
+    toast("隐藏地址暂不支持正文图片", "移除正文图片后再发送，或改用 SMTP", "error");
     return;
   }
   const plainBody = richMode ? composeRichPlainText() : byId("smtp-body").value;
@@ -3197,7 +3277,7 @@ async function handleComposeSend(event) {
   }
   body.region = state.region;
   if (state.composeTransport === "icloud") {
-    await previewIcloudSend(body);
+    await previewIcloudSend(body, [...state.composeAttachments]);
     return;
   }
   await submitComposeMessage(body, { transport: "smtp" });

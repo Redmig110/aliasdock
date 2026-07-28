@@ -23,7 +23,7 @@ IC-VeilMail turns the original Hide My Email command-line workflow into a comple
 - Track aliases as available, used, or trashed; permanently delete eligible cloud aliases after confirmation.
 - Automatically sync inbox, sent, and junk mail through IMAP, use IMAP IDLE to trigger updates, and extract verification codes locally.
 - Search, inspect, select, move, and permanently delete mailbox messages.
-- Send new mail or reply from the matching Hide My Email address by reusing the saved iCloud web session.
+- Send new mail or reply with ordinary attachments from the matching Hide My Email address by reusing the saved iCloud web session.
 - Send plain-text or rich HTML mail with CC, BCC, attachments, and CID-backed inline images through a separately configured SMTP account.
 - Export address and message data as CSV.
 - Support global iCloud and iCloud China regions.
@@ -84,7 +84,7 @@ Apple stores Hide My Email Sent copies with the primary account and an internal 
 
 The compose window provides two outbound modes:
 
-- **Hide My Email** uses the saved iCloud Cookie, accepts exactly one recipient, and asks iCloud to create or reuse the recipient-specific hidden sender. Before sending, the UI displays the exact hidden sender and recipient selected by Apple and requires confirmation. The server checks the address again during the actual send so a route change cannot pass silently. The compose UI labels this behavior as **Auto Hide** because Apple does not expose an arbitrary existing-alias selector. After delivery, the sender is recorded locally when possible; a local write failure is reported without retrying the already-sent message. Replies use the Apple relay route stored with the received message and are checked against the original hidden address on the server.
+- **Hide My Email** uses the saved iCloud Cookie, accepts exactly one recipient, supports ordinary attachments through iCloud's authenticated web-mail upload path, and asks iCloud to create or reuse the recipient-specific hidden sender. Before sending, the UI displays the exact hidden sender, recipient, and attachment summary selected for delivery and requires confirmation. The server checks the address again during the actual send so a route change cannot pass silently. The compose UI labels this behavior as **Auto Hide** because Apple does not expose an arbitrary existing-alias selector. After delivery, the sender is recorded locally when possible; a local write failure is reported without retrying the already-sent message. Replies use the Apple relay route stored with the received message and are checked against the original hidden address on the server.
 - **SMTP** uses a separately configured mail account and supports CC, BCC, attachments, and inline images.
 
 The dashboard generator offers **Normal Reserve / Mail Route** modes. Normal reserve is subject to Apple's ordinary alias creation quota. Mail Route creates unique recipients from a base mailbox that supports `+tag` addressing, then asks Apple to create or reuse one mail-origin hidden address per route. It registers routes without delivering messages. These addresses are saved as used because each is already bound to its recipient route. Each request handles up to 50 routes; Apple's own rate limits still apply.
@@ -103,9 +103,9 @@ Other providers, including QQ Mail, can be used when they offer SMTP with STARTT
 
 The rich-text editor supports formatted text plus inline GIF, JPEG, PNG, or WebP images selected from the toolbar, pasted from the clipboard, or dropped into the message body. Inline images use CID MIME parts for broad mail-client compatibility rather than Data URLs.
 
-IC-VeilMail accepts up to 10 combined attachments and inline images with a 14 MiB per-file and combined raw size limit. This leaves room for MIME encoding under iCloud Mail's 20 MB message limit; Mail Drop is not available through ordinary SMTP.
+IC-VeilMail accepts up to 10 files with a 14 MiB per-file and combined raw size limit. In SMTP mode, ordinary attachments and inline images share this allowance. This leaves room for MIME encoding under iCloud Mail's 20 MB message limit.
 
-Attachments and inline images are currently limited to SMTP mode. Hide My Email mode rejects them explicitly instead of silently dropping files.
+Ordinary attachments work in both outbound modes. CID-backed inline images remain limited to SMTP mode, and Mail Drop is not implemented.
 
 ## Local Data
 
