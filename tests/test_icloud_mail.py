@@ -156,6 +156,32 @@ class ICloudMailClientTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaisesRegex(ICloudMailError, "different recipient"):
             await self.client.resolve_hidden_sender("recipient@example.com")
 
+    async def test_rejects_send_when_hidden_address_changes_after_preview(self):
+        self.client.resolve_hidden_sender = AsyncMock(
+            return_value=self.client._hidden_sender_from_payload(
+                {
+                    "hme": "changed@icloud.com",
+                    "forwardToEmail": "owner@icloud.com",
+                    "recipientMailId": "recipient@example.com",
+                    "replyToAddress": "relay@icloud.com",
+                    "createTimestamp": 42,
+                    "isActive": True,
+                }
+            )
+        )
+        self.client._request_json = AsyncMock()
+
+        with self.assertRaises(ICloudMailError) as context:
+            await self.client.send_hidden_message(
+                recipient="recipient@example.com",
+                subject="Hello",
+                text_body="Plain body",
+                expected_sender="previewed@icloud.com",
+            )
+
+        self.assertEqual(context.exception.code, "icloud_sender_changed")
+        self.client._request_json.assert_not_awaited()
+
     async def test_uses_requested_recipient_when_provider_omits_recipient_mail_id(self):
         self.client._request_json = AsyncMock(
             return_value={

@@ -703,6 +703,15 @@ select {
   background: var(--surface-subtle);
 }
 
+.generator-mode-toggle,
+.generate-recipient-field {
+  grid-column: 1 / -1;
+}
+
+.generator-mode-toggle {
+  justify-self: start;
+}
+
 .generate-button {
   grid-column: 1 / -1;
   justify-self: start;
@@ -947,7 +956,7 @@ html[data-theme="dark"] .button-primary {
 
 .generated-item {
   display: grid;
-  grid-template-columns: 26px minmax(0, 1fr) 36px;
+  grid-template-columns: 26px minmax(0, 1fr) 44px;
   min-height: 42px;
   align-items: center;
   gap: 9px;
@@ -971,6 +980,41 @@ html[data-theme="dark"] .button-primary {
   font-size: 12px;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.generated-item.has-route {
+  grid-template-columns: 26px minmax(0, 1fr) auto 44px;
+  min-height: 58px;
+}
+
+.generated-item.is-reused > .lucide {
+  color: var(--amber);
+}
+
+.generated-item-content {
+  display: grid;
+  min-width: 0;
+  gap: 3px;
+}
+
+.generated-route-recipient {
+  min-width: 0;
+  overflow: hidden;
+  color: var(--text-muted);
+  font-size: 11px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.generated-route-state {
+  color: var(--green);
+  font-size: 11px;
+  font-weight: 700;
+  white-space: nowrap;
+}
+
+.generated-item.is-reused .generated-route-state {
+  color: var(--amber);
 }
 
 .dashboard-split {
@@ -1696,6 +1740,7 @@ code.cell-primary {
 .message-resolution-dialog,
 .message-detail-dialog,
 .address-label-dialog,
+.icloud-send-confirm-dialog,
 .compose-dialog {
   width: min(420px, calc(100vw - 32px));
   padding: 0;
@@ -1710,6 +1755,7 @@ code.cell-primary {
 .message-resolution-dialog::backdrop,
 .message-detail-dialog::backdrop,
 .address-label-dialog::backdrop,
+.icloud-send-confirm-dialog::backdrop,
 .compose-dialog::backdrop {
   background: rgba(8, 12, 16, 0.5);
   backdrop-filter: blur(3px);
@@ -1717,6 +1763,80 @@ code.cell-primary {
 
 .address-label-dialog {
   width: min(480px, calc(100vw - 32px));
+}
+
+.icloud-send-confirm-dialog {
+  width: min(520px, calc(100vw - 32px));
+}
+
+.icloud-send-confirm-dialog form {
+  display: flex;
+  flex-direction: column;
+}
+
+.icloud-send-confirm-content {
+  display: grid;
+  gap: 18px;
+  padding: 20px;
+}
+
+.icloud-send-route-state {
+  display: flex;
+  min-width: 0;
+  align-items: center;
+  gap: 10px;
+  color: var(--text-soft);
+  font-size: 13px;
+  font-weight: 700;
+}
+
+.icloud-send-route-state .lucide {
+  width: 20px;
+  height: 20px;
+  flex: 0 0 auto;
+  color: var(--green);
+}
+
+.icloud-send-confirm-details {
+  display: grid;
+  margin: 0;
+  border-top: 1px solid var(--border);
+  border-bottom: 1px solid var(--border);
+}
+
+.icloud-send-confirm-details > div {
+  display: grid;
+  min-width: 0;
+  grid-template-columns: 120px minmax(0, 1fr);
+  gap: 14px;
+  padding: 13px 0;
+}
+
+.icloud-send-confirm-details > div + div {
+  border-top: 1px solid var(--border);
+}
+
+.icloud-send-confirm-details dt,
+.icloud-send-confirm-details dd {
+  min-width: 0;
+  margin: 0;
+}
+
+.icloud-send-confirm-details dt {
+  color: var(--text-muted);
+  font-size: 11px;
+  font-weight: 700;
+}
+
+.icloud-send-confirm-details dd,
+.icloud-send-confirm-details code {
+  color: var(--text);
+  font-size: 13px;
+  overflow-wrap: anywhere;
+}
+
+.icloud-send-confirm-details code {
+  font-family: "Cascadia Code", "SFMono-Regular", Consolas, monospace;
 }
 
 .address-label-dialog form {
@@ -2935,6 +3055,7 @@ code.cell-primary {
 
   .message-detail-dialog,
   .address-label-dialog,
+  .icloud-send-confirm-dialog,
   .compose-dialog {
     width: calc(100vw - 20px);
     max-height: calc(100dvh - 20px);
@@ -2989,6 +3110,7 @@ code.cell-primary {
 
   .compose-header,
   .address-label-fields,
+  .icloud-send-confirm-content,
   .compose-fields,
   .compose-actions {
     padding-right: 15px;
@@ -3044,6 +3166,11 @@ code.cell-primary {
 
   .compose-actions .button {
     flex: 1;
+  }
+
+  .icloud-send-confirm-details > div {
+    grid-template-columns: 1fr;
+    gap: 4px;
   }
 
   .account-details {

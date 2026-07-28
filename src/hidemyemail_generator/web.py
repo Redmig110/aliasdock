@@ -6,6 +6,7 @@ import ipaddress
 import json
 import logging
 import re
+import secrets
 import socket
 import ssl
 import threading
@@ -27,6 +28,8 @@ from hidemyemail_generator.icloud_mail import (
     HiddenMailSender,
     ICloudMailError,
     ICloudReplyContext,
+    resolve_hidden_icloud_sender,
+    resolve_hidden_icloud_sender_results,
     resolve_hidden_icloud_senders,
     send_hidden_icloud_message,
 )
@@ -949,9 +952,7 @@ async def handle_messages(request: web.Request) -> web.Response:
         folder,
         account_keys,
     )
-    return _json_ok(
-        {"items": items, "total": len(items), "box": box, "folder": folder}
-    )
+    return _json_ok({"items": items, "total": len(items), "box": box, "folder": folder})
 
 
 def _normalize_remote_image_url(value: Any) -> str | None:
@@ -1218,8 +1219,7 @@ def _read_message_detail(config: WebConfig, message_id: int) -> dict | None:
         )
         item["reply_recipient"] = reply_recipient
         item["can_reply_via_hme"] = bool(
-            item.get("folder")
-            != _configured_mailbox_folder(config, "sent")
+            item.get("folder") != _configured_mailbox_folder(config, "sent")
             and reply_recipient
             and SMTP_ADDRESS_RE.fullmatch(item.get("hme_address") or "")
         )
@@ -1372,6 +1372,130 @@ async def handle_generate(request: web.Request) -> web.Response:
             "emails": emails,
             "requested": count,
             "generated": len(emails),
+            "failures": failures,
+        }
+    )
+
+
+def _outbound_route_recipients(recipient: str, count: int) -> list[str]:
+    local, domain = recipient.rsplit("@", 1)
+    base_local = local.split("+", 1)[0]
+    recipients = [
+        f"{base_local}+veil-{secrets.token_hex(6)}@{domain}" for _ in range(count)
+    ]
+    if any(
+        len(item) > 320 or not SMTP_ADDRESS_RE.fullmatch(item) for item in recipients
+    ):
+        raise ApiError(
+            400,
+            "The recipient address is too long for tagged aliases",
+            "invalid_recipient",
+        )
+    return recipients
+
+
+def _persist_generated_mail_routes(
+    config: WebConfig,
+    routes: list[HiddenMailSender],
+    label: str,
+) -> None:
+    sent_config = None
+    try:
+        inbox_config = load_config(str(config.inbox_config_file))
+        if inbox_config.sent_folder:
+            sent_config = inbox_config.for_folder(inbox_config.sent_folder)
+    except (OSError, UnicodeError, ValueError):
+        pass
+
+    conn = connect_db(str(config.db_file))
+    try:
+        for route in routes:
+            upsert_address(
+                conn,
+                route.address,
+                label=label,
+                state="used",
+                source="icloud",
+                note="Created through iCloud outbound mail routing",
+                force_state=True,
+            )
+            upsert_hme_outbound_route(
+                conn,
+                route.forward_to_address,
+                route.reply_to_address,
+                route.address,
+                route.recipient_address,
+                account_key=sent_config.account_key if sent_config else "",
+                folder=sent_config.folder if sent_config else "",
+            )
+    finally:
+        conn.close()
+
+    with config.output_file.open("a", encoding="utf-8") as output:
+        output.write("\n".join(dict.fromkeys(route.address for route in routes)) + "\n")
+    secure_private_file(config.output_file)
+
+
+async def handle_generate_mail_routes(request: web.Request) -> web.Response:
+    payload = await _read_json(request)
+    config = request.app[CONFIG_KEY]
+    label = _required_text(payload, "label", label="Label", max_length=160)
+    count = _bounded_int(
+        payload.get("count"),
+        label="Count",
+        minimum=1,
+        maximum=MAX_GENERATION_COUNT,
+        default=1,
+    )
+    recipients = _recipient_addresses(
+        payload.get("recipient"),
+        label="Recipient",
+        required=True,
+    )
+    if len(recipients) != 1:
+        raise ApiError(
+            400,
+            "Mail-route generation requires exactly one base recipient",
+            "hme_single_recipient",
+        )
+    tagged_recipients = _outbound_route_recipients(recipients[0], count)
+    region = _region_from(payload, config)
+    cookie = _load_icloud_mail_cookie(config, region)
+    account_info = await _load_icloud_mail_account(config, region)
+    try:
+        results = await resolve_hidden_icloud_sender_results(
+            cookie,
+            region,
+            account_info,
+            recipients=tagged_recipients,
+        )
+    except ICloudMailError as exc:
+        raise _icloud_mail_api_error(exc) from exc
+    routes = [result.sender for result in results if result.sender is not None]
+    errors = [result.error for result in results if result.error is not None]
+    if not routes:
+        if errors:
+            raise _icloud_mail_api_error(errors[0])
+        raise ApiError(
+            502,
+            "iCloud did not create any hidden-address routes",
+            "icloud_hme_resolution_failed",
+        )
+    await asyncio.to_thread(_persist_generated_mail_routes, config, routes, label)
+    failures = [str(error) for error in errors]
+    return _json_ok(
+        {
+            "emails": list(dict.fromkeys(route.address for route in routes)),
+            "routes": [
+                {
+                    "email": route.address,
+                    "recipient": route.recipient_address,
+                    "reusedExistingAddress": route.reused_existing,
+                }
+                for route in routes
+            ],
+            "requested": count,
+            "generated": len(set(route.address.casefold() for route in routes)),
             "failures": failures,
         }
     )
@@ -1985,9 +2109,7 @@ class _InlineImageReferenceParser(HTMLParser):
         super().__init__(convert_charrefs=True)
         self.content_ids: set[str] = set()
 
-    def handle_starttag(
-        self, tag: str, attrs: list[tuple[str, str | None]]
-    ) -> None:
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         if tag.lower() != "img":
             return
         source = next((value for name, value in attrs if name.lower() == "src"), None)
@@ -2021,9 +2143,7 @@ def _smtp_file_data(
     try:
         data = base64.b64decode(encoded, validate=True)
     except (binascii.Error, ValueError) as exc:
-        raise ApiError(
-            400, f"{label} data must be valid Base64", error_code
-        ) from exc
+        raise ApiError(400, f"{label} data must be valid Base64", error_code) from exc
     return filename, content_type, data
 
 
@@ -2212,6 +2332,9 @@ async def handle_smtp_send(request: web.Request) -> web.Response:
     except Exception as exc:
         detail = _smtp_failure_detail(exc, smtp_config)
         raise ApiError(502, f"SMTP send failed: {detail}", "smtp_send_failed") from exc
+    push_service = request.app[INBOX_PUSH_SERVICE_KEY]
+    if push_service is not None:
+        push_service.request_sync(reason="outbound")
     return _json_ok(
         {
             "accepted": delivery.accepted,
@@ -2306,6 +2429,161 @@ def _reply_references(context: dict[str, Any]) -> tuple[str, ...]:
     return tuple(ordered)
 
 
+async def _icloud_mail_target(
+    config: WebConfig,
+    payload: dict[str, Any],
+) -> tuple[str, ICloudReplyContext | None]:
+    raw_reply_message_id = payload.get("replyMessageId")
+    if raw_reply_message_id in (None, ""):
+        recipients = _recipient_addresses(payload.get("to"), label="To", required=True)
+        if len(recipients) != 1:
+            raise ApiError(
+                400,
+                "Hide My Email supports exactly one recipient",
+                "hme_single_recipient",
+            )
+        return recipients[0], None
+
+    reply_message_id = _bounded_int(
+        raw_reply_message_id,
+        label="Reply message id",
+        minimum=1,
+        maximum=9_223_372_036_854_775_807,
+        default=1,
+    )
+    context = await asyncio.to_thread(
+        _read_message_reply_context,
+        config,
+        reply_message_id,
+    )
+    if context is None:
+        raise ApiError(404, "Message was not found", "message_not_found")
+    if context.get("folder") == _configured_mailbox_folder(config, "sent"):
+        raise ApiError(
+            409,
+            "Sent messages cannot be used as Hide My Email reply routes",
+            "icloud_reply_unavailable",
+        )
+    recipient = _single_stored_address(
+        context.get("reply_recipient"),
+        label="Reply recipient",
+    )
+    hidden_sender = _single_stored_address(
+        context.get("hme_address"),
+        label="Original hidden address",
+    )
+    message_ids = _stored_message_ids(context.get("message_id_header"))
+    return recipient, ICloudReplyContext(
+        message_guid=f"message:{context['folder']}/{context['uid']}",
+        message_id=message_ids[0] if message_ids else "",
+        references=_reply_references(context),
+        expected_sender=hidden_sender,
+    )
+
+
+def _load_icloud_mail_cookie(config: WebConfig, region: str) -> str:
+    if not config.cookie_file.exists():
+        raise ApiError(409, "Configure the iCloud cookie first", "cookie_missing")
+    try:
+        cookie, _ = load_cookie_context(str(config.cookie_file), region)
+    except (OSError, UnicodeError, ValueError) as exc:
+        raise ApiError(
+            409,
+            "The saved iCloud cookie is invalid",
+            "cookie_invalid",
+        ) from exc
+    if not cookie:
+        raise ApiError(409, "The saved iCloud cookie is empty", "cookie_missing")
+    return cookie
+
+
+async def _load_icloud_mail_account(
+    config: WebConfig,
+    region: str,
+) -> dict[str, Any]:
+    account_info = await fetch_account_info(str(config.cookie_file), region)
+    if not isinstance(account_info, dict) or account_info.get("error"):
+        raise ApiError(
+            401,
+            "The saved iCloud session is no longer valid; capture a new Cookie",
+            "icloud_session_invalid",
+        )
+    return account_info
+
+
+def _confirmed_hidden_sender(payload: dict[str, Any]) -> str:
+    sender = _optional_text(
+        payload,
+        "expectedSender",
+        label="Confirmed hidden sender",
+        max_length=320,
+    )
+    if not sender:
+        raise ApiError(
+            409,
+            "Preview and confirm the hidden sender before sending",
+            "icloud_sender_confirmation_required",
+        )
+    if not SMTP_ADDRESS_RE.fullmatch(sender):
+        raise ApiError(
+            400,
+            "Confirmed hidden sender is invalid",
+            "invalid_sender",
+        )
+    return sender
+
+
+def _icloud_mail_api_error(exc: ICloudMailError) -> ApiError:
+    if exc.code == "icloud_session_invalid":
+        status = 401
+    elif exc.code in {
+        "icloud_reply_route_mismatch",
+        "icloud_hme_route_mismatch",
+        "icloud_hme_inactive",
+        "icloud_sender_changed",
+    }:
+        status = 409
+    else:
+        status = 502
+    return ApiError(status, str(exc), exc.code)
+
+
+async def handle_icloud_mail_preview(request: web.Request) -> web.Response:
+    payload = await _read_json(request)
+    config = request.app[CONFIG_KEY]
+    region = _region_from(payload, config)
+    recipient, reply = await _icloud_mail_target(config, payload)
+    cookie = _load_icloud_mail_cookie(config, region)
+    account_info = await _load_icloud_mail_account(config, region)
+    try:
+        sender = await resolve_hidden_icloud_sender(
+            cookie,
+            region,
+            account_info,
+            recipient=recipient,
+        )
+        if (
+            reply is not None
+            and reply.expected_sender
+            and sender.address.casefold() != reply.expected_sender.casefold()
+        ):
+            raise ICloudMailError(
+                "The hidden address resolved by iCloud does not match the original message",
+                "icloud_reply_route_mismatch",
+            )
+    except ICloudMailError as exc:
+        raise _icloud_mail_api_error(exc) from exc
+
+    return _json_ok(
+        {
+            "transport": "icloud",
+            "sender": sender.address,
+            "recipient": recipient,
+            "reusedExistingAddress": sender.reused_existing,
+        }
+    )
+
+
 async def handle_icloud_mail_send(request: web.Request) -> web.Response:
     payload = await _read_json(request)
     config = request.app[CONFIG_KEY]
@@ -2349,70 +2627,20 @@ async def handle_icloud_mail_send(request: web.Request) -> web.Response:
                 "hme_attachments_unsupported",
             )
 
-    reply: ICloudReplyContext | None = None
-    raw_reply_message_id = payload.get("replyMessageId")
-    if raw_reply_message_id not in (None, ""):
-        reply_message_id = _bounded_int(
-            raw_reply_message_id,
-            label="Reply message id",
-            minimum=1,
-            maximum=9_223_372_036_854_775_807,
-            default=1,
-        )
-        context = await asyncio.to_thread(
-            _read_message_reply_context,
-            config,
-            reply_message_id,
-        )
-        if context is None:
-            raise ApiError(404, "Message was not found", "message_not_found")
-        if context.get("folder") == _configured_mailbox_folder(config, "sent"):
-            raise ApiError(
-                409,
-                "Sent messages cannot be used as Hide My Email reply routes",
-                "icloud_reply_unavailable",
-            )
-        recipient = _single_stored_address(
-            context.get("reply_recipient"),
-            label="Reply recipient",
-        )
-        hidden_sender = _single_stored_address(
-            context.get("hme_address"),
-            label="Original hidden address",
-        )
-        message_ids = _stored_message_ids(context.get("message_id_header"))
-        reply = ICloudReplyContext(
-            message_guid=f"message:{context['folder']}/{context['uid']}",
-            message_id=message_ids[0] if message_ids else "",
-            references=_reply_references(context),
-            expected_sender=hidden_sender,
-        )
-    else:
-        recipients = _recipient_addresses(payload.get("to"), label="To", required=True)
-        if len(recipients) != 1:
-            raise ApiError(
-                400,
-                "Hide My Email supports exactly one recipient",
-                "hme_single_recipient",
-            )
-        recipient = recipients[0]
-
-    if not config.cookie_file.exists():
-        raise ApiError(409, "Configure the iCloud cookie first", "cookie_missing")
-    try:
-        cookie, _ = load_cookie_context(str(config.cookie_file), region)
-    except (OSError, UnicodeError, ValueError) as exc:
-        raise ApiError(409, "The saved iCloud cookie is invalid", "cookie_invalid") from exc
-    if not cookie:
-        raise ApiError(409, "The saved iCloud cookie is empty", "cookie_missing")
-
-    account_info = await fetch_account_info(str(config.cookie_file), region)
-    if not isinstance(account_info, dict) or account_info.get("error"):
+    recipient, reply = await _icloud_mail_target(config, payload)
+    cookie = _load_icloud_mail_cookie(config, region)
+    expected_sender = _confirmed_hidden_sender(payload)
+    if (
+        reply is not None
+        and reply.expected_sender
+        and expected_sender.casefold() != reply.expected_sender.casefold()
+    ):
         raise ApiError(
-            401,
-            "The saved iCloud session is no longer valid; capture a new Cookie",
-            "icloud_session_invalid",
+            409,
+            "The confirmed hidden address does not match the original message",
+            "icloud_sender_changed",
         )
+    account_info = await _load_icloud_mail_account(config, region)
     try:
         delivery = await send_hidden_icloud_message(
             cookie,
@@ -2422,20 +2650,11 @@ async def handle_icloud_mail_send(request: web.Request) -> web.Response:
             subject=subject,
             text_body=body,
             html_body=html_body,
+            expected_sender=expected_sender,
             reply=reply,
         )
     except ICloudMailError as exc:
-        if exc.code == "icloud_session_invalid":
-            status = 401
-        elif exc.code in {
-            "icloud_reply_route_mismatch",
-            "icloud_hme_route_mismatch",
-            "icloud_hme_inactive",
-        }:
-            status = 409
-        else:
-            status = 502
-        raise ApiError(status, str(exc), exc.code) from exc
+        raise _icloud_mail_api_error(exc) from exc
     except Exception as exc:
         LOGGER.exception("Unhandled iCloud Mail send failure")
         raise ApiError(
@@ -2458,6 +2677,10 @@ async def handle_icloud_mail_send(request: web.Request) -> web.Response:
     except Exception:
         # Sending already succeeded; returning an error here could cause a duplicate retry.
         LOGGER.exception("Could not record the outbound Hide My Email address")
+
+    push_service = request.app[INBOX_PUSH_SERVICE_KEY]
+    if push_service is not None:
+        push_service.request_sync(reason="outbound")
 
     return _json_ok(
         {
@@ -2556,9 +2779,7 @@ def create_app(
     app.router.add_get("/api/addresses", handle_addresses)
     app.router.add_patch("/api/addresses/state", handle_address_state)
     app.router.add_patch("/api/addresses/label", handle_address_label)
-    app.router.add_patch(
-        "/api/icloud/addresses/label", handle_icloud_address_label
-    )
+    app.router.add_patch("/api/icloud/addresses/label", handle_icloud_address_label)
     app.router.add_delete("/api/addresses", handle_address_delete)
     app.router.add_get("/api/messages", handle_messages)
     app.router.add_get(
@@ -2569,6 +2790,7 @@ def create_app(
     app.router.add_delete("/api/messages", handle_message_delete)
     app.router.add_post("/api/messages/resolve", handle_message_resolution)
     app.router.add_post("/api/generate", handle_generate)
+    app.router.add_post("/api/generate/mail-routes", handle_generate_mail_routes)
     app.router.add_post("/api/icloud/sync", handle_icloud_sync)
     app.router.add_post("/api/account/check", handle_account_check)
     app.router.add_put("/api/cookie", handle_cookie_save)
@@ -2580,6 +2802,7 @@ def create_app(
     app.router.add_put("/api/smtp/config", handle_smtp_config_put)
     app.router.add_post("/api/smtp/check", handle_smtp_check)
     app.router.add_post("/api/smtp/send", handle_smtp_send)
+    app.router.add_post("/api/icloud/mail/preview", handle_icloud_mail_preview)
     app.router.add_post("/api/icloud/mail/send", handle_icloud_mail_send)
     app.router.add_post("/api/export", handle_export)
     app.router.add_get("/api/exports/{filename}", handle_export_file)

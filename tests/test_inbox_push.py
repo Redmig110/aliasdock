@@ -69,6 +69,23 @@ class ImapIdleProtocolTests(unittest.TestCase):
         self.assertFalse(changed)
         self.assertEqual(mailbox.sent[-1], b"DONE\r\n")
 
+    def test_wake_request_completes_idle_without_reporting_server_change(self):
+        mailbox = FakeIdleMailbox([None])
+        wake_event = threading.Event()
+        wake_event.set()
+
+        changed = wait_for_idle_change(
+            mailbox,
+            threading.Event(),
+            threading.Event(),
+            wake_event=wake_event,
+            renew_seconds=30,
+            selector=lambda *_args: self.fail("selector should not be called"),
+        )
+
+        self.assertFalse(changed)
+        self.assertEqual(mailbox.sent[-1], b"DONE\r\n")
+
     def test_detects_change_arriving_before_idle_continuation(self):
         mailbox = FakeIdleMailbox([b"* 13 EXISTS", None])
 
@@ -121,7 +138,11 @@ class InboxPushServiceTests(unittest.TestCase):
     def test_initial_sync_and_idle_change_publish_updates(self):
         events = []
         mailbox = MagicMock()
-        sync_results = iter([[{"id": 1}], []])
+        sync_folders = []
+
+        def sync_runner(config, **_kwargs):
+            sync_folders.append(config.folder)
+            return [{"id": 1}] if len(sync_folders) == 1 else []
 
         service = InboxPushService(
             "inbox.json",
@@ -129,7 +150,7 @@ class InboxPushServiceTests(unittest.TestCase):
             events.append,
             sync_limit=10,
             config_loader=lambda _path: self.config,
-            sync_runner=lambda *_args, **_kwargs: next(sync_results),
+            sync_runner=sync_runner,
             mailbox_factory=lambda _config: mailbox,
         )
 
@@ -151,12 +172,97 @@ class InboxPushServiceTests(unittest.TestCase):
             [(event["reason"], event["inserted"]) for event in update_events],
             [("connected", 1), ("idle", 0)],
         )
+        self.assertEqual(
+            sync_folders,
+            ["INBOX", "Sent Messages", "Junk"] * 2,
+        )
+        self.assertEqual(update_events[0]["inboxInserted"], 1)
+        self.assertEqual(update_events[0]["sentInserted"], 0)
+        self.assertEqual(update_events[0]["junkInserted"], 0)
         self.assertIn(
             "connected",
             [event.get("status") for event in events],
         )
         self.assertEqual(events[-1]["status"], "stopped")
         mailbox.logout.assert_called_once()
+
+    def test_requested_outbound_sync_wakes_idle_and_updates_all_mailboxes(self):
+        events = []
+        sync_folders = []
+        mailbox = MagicMock()
+        service = InboxPushService(
+            "inbox.json",
+            "mail.db",
+            events.append,
+            config_loader=lambda _path: self.config,
+            sync_runner=lambda config, **_kwargs: (
+                sync_folders.append(config.folder) or []
+            ),
+            mailbox_factory=lambda _config: mailbox,
+        )
+        idle_calls = 0
+
+        def idle_waiter(_mailbox, stop_event, _reconnect_event, **_kwargs):
+            nonlocal idle_calls
+            idle_calls += 1
+            if idle_calls == 1:
+                service.request_sync(reason="outbound")
+                return False
+            stop_event.set()
+            return False
+
+        service._idle_waiter = idle_waiter
+        service._run()
+
+        update_events = [event for event in events if event["type"] == "inbox_updated"]
+        self.assertEqual(
+            [event["reason"] for event in update_events],
+            ["connected", "outbound"],
+        )
+        self.assertEqual(
+            sync_folders,
+            ["INBOX", "Sent Messages", "Junk"] * 2,
+        )
+
+    def test_periodic_full_sync_updates_sent_and_junk_without_idle_change(self):
+        events = []
+        sync_folders = []
+        mailbox = MagicMock()
+        clock = iter([0.0, 0.0, 2.0, 2.0])
+        service = InboxPushService(
+            "inbox.json",
+            "mail.db",
+            events.append,
+            full_sync_seconds=1.0,
+            config_loader=lambda _path: self.config,
+            sync_runner=lambda config, **_kwargs: (
+                sync_folders.append(config.folder) or []
+            ),
+            mailbox_factory=lambda _config: mailbox,
+            monotonic=lambda: next(clock, 2.0),
+        )
+        idle_calls = 0
+
+        def idle_waiter(_mailbox, stop_event, _reconnect_event, **_kwargs):
+            nonlocal idle_calls
+            idle_calls += 1
+            if idle_calls == 1:
+                return False
+            stop_event.set()
+            return False
+
+        service._idle_waiter = idle_waiter
+        service._run()
+
+        update_events = [event for event in events if event["type"] == "inbox_updated"]
+        self.assertEqual(
+            [event["reason"] for event in update_events],
+            ["connected", "poll"],
+        )
+        self.assertEqual(
+            sync_folders,
+            ["INBOX", "Sent Messages", "Junk"] * 2,
+        )
 
     def test_drain_sync_repeats_until_batch_is_short(self):
         events = []
@@ -207,9 +313,7 @@ class InboxPushServiceTests(unittest.TestCase):
             ["INBOX", "Sent Messages", "Junk"],
         )
         self.assertTrue(all(call["cancel_check"] for _folder, call in sync_calls))
-        self.assertTrue(
-            all(call["mailbox_observer"] for _folder, call in sync_calls)
-        )
+        self.assertTrue(all(call["mailbox_observer"] for _folder, call in sync_calls))
         self.assertEqual(len(result.inbox), 1)
         self.assertEqual(len(result.sent), 1)
         self.assertEqual(len(result.junk), 1)
@@ -462,4 +566,4 @@ class InboxPushServiceTests(unittest.TestCase):
         service._thread.join(2)
         service.stop(timeout=2)
 
-        self.assertEqual(sync_users, ["new@example.com"])
+        self.assertEqual(sync_users, ["new@example.com"] * 2)

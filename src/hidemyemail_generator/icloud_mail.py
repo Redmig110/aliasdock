@@ -49,6 +49,13 @@ class HiddenMailSender:
 
 
 @dataclass(frozen=True)
+class HiddenMailSenderResult:
+    recipient: str
+    sender: HiddenMailSender | None = None
+    error: ICloudMailError | None = None
+
+
+@dataclass(frozen=True)
 class ICloudReplyContext:
     message_guid: str
     message_id: str = ""
@@ -337,9 +344,15 @@ class ICloudMailClient:
         subject: str,
         text_body: str,
         html_body: str | None = None,
+        expected_sender: str = "",
         reply: ICloudReplyContext | None = None,
     ) -> ICloudMailDelivery:
         sender = await self.resolve_hidden_sender(recipient)
+        if expected_sender and sender.address.casefold() != expected_sender.casefold():
+            raise ICloudMailError(
+                "The hidden address selected by iCloud changed before sending",
+                "icloud_sender_changed",
+            )
         if (
             reply is not None
             and reply.expected_sender
@@ -412,6 +425,7 @@ async def send_hidden_icloud_message(
     subject: str,
     text_body: str,
     html_body: str | None = None,
+    expected_sender: str = "",
     reply: ICloudReplyContext | None = None,
 ) -> ICloudMailDelivery:
     services = discover_icloud_mail_services(account_info, region)
@@ -421,8 +435,21 @@ async def send_hidden_icloud_message(
             subject=subject,
             text_body=text_body,
             html_body=html_body,
+            expected_sender=expected_sender,
             reply=reply,
         )
+
+
+async def resolve_hidden_icloud_sender(
+    cookie: str,
+    region: str,
+    account_info: dict[str, Any],
+    *,
+    recipient: str,
+) -> HiddenMailSender:
+    services = discover_icloud_mail_services(account_info, region)
+    async with ICloudMailClient(cookie, region, services) as client:
+        return await client.resolve_hidden_sender(recipient)
 
 
 async def resolve_hidden_icloud_senders(
@@ -432,6 +459,22 @@ async def resolve_hidden_icloud_senders(
     *,
     recipients: list[str],
 ) -> list[HiddenMailSender]:
+    results = await resolve_hidden_icloud_sender_results(
+        cookie,
+        region,
+        account_info,
+        recipients=recipients,
+    )
+    return [result.sender for result in results if result.sender is not None]
+
+
+async def resolve_hidden_icloud_sender_results(
+    cookie: str,
+    region: str,
+    account_info: dict[str, Any],
+    *,
+    recipients: list[str],
+) -> list[HiddenMailSenderResult]:
     unique_recipients: dict[str, str] = {}
     for recipient in recipients:
         normalized = recipient.strip()
@@ -452,4 +495,20 @@ async def resolve_hidden_icloud_senders(
             *(resolve(recipient) for recipient in unique_recipients.values()),
             return_exceptions=True,
         )
-    return [result for result in results if isinstance(result, HiddenMailSender)]
+    resolved: list[HiddenMailSenderResult] = []
+    for recipient, result in zip(unique_recipients.values(), results, strict=True):
+        if isinstance(result, HiddenMailSender):
+            resolved.append(HiddenMailSenderResult(recipient, sender=result))
+        elif isinstance(result, ICloudMailError):
+            resolved.append(HiddenMailSenderResult(recipient, error=result))
+        else:
+            resolved.append(
+                HiddenMailSenderResult(
+                    recipient,
+                    error=ICloudMailError(
+                        "iCloud could not resolve the hidden-address route",
+                        "icloud_hme_resolution_failed",
+                    ),
+                )
+            )
+    return resolved

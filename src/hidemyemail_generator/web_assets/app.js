@@ -64,10 +64,12 @@ const COMPOSE_STATEFUL_COMMANDS = new Set([
   "insertUnorderedList",
   "insertOrderedList",
 ]);
+const OUTBOUND_SYNC_RETRY_DELAYS = Object.freeze([1800, 5000]);
 const MESSAGE_VIEWER_URL = "/assets/message-viewer.html?v=2.0.0-42";
 
 const state = {
   view: "dashboard",
+  generationMode: "reserve",
   region: localStorage.getItem("hme-region") || "global",
   addressFilter: "all",
   addressSearch: "",
@@ -98,6 +100,8 @@ const state = {
   inboxEventSource: null,
   inboxPushRefreshTimer: null,
   pendingInboxPushEvent: null,
+  outboundMailboxSyncTimer: null,
+  outboundMailboxSyncRequestId: 0,
   status: null,
   inboxConfig: {
     configured: false,
@@ -116,6 +120,7 @@ const state = {
   composeAttachments: [],
   composeInlineImages: [],
   composeSelectionRange: null,
+  composePendingIcloudSend: null,
 };
 
 function byId(id) {
@@ -1707,11 +1712,38 @@ function renderGenerated(result) {
   clearElement(output);
   const list = document.createElement("div");
   list.className = "generated-list";
-  result.emails.forEach((email) => {
+  const routes = Array.isArray(result.routes) ? result.routes : [];
+  const generatedItems = routes.length
+    ? routes
+    : result.emails.map((email) => ({ email }));
+  generatedItems.forEach((route) => {
+    const email = route.email;
     const item = document.createElement("div");
     item.className = "generated-item";
-    item.appendChild(makeIcon("circle-check"));
-    item.appendChild(createTextElement("code", "", email));
+    const reused = route.reusedExistingAddress === true;
+    item.appendChild(makeIcon(reused ? "rotate-ccw" : "circle-check"));
+    if (route.recipient) {
+      item.classList.add("has-route");
+      if (reused) {
+        item.classList.add("is-reused");
+      }
+      const content = document.createElement("div");
+      content.className = "generated-item-content";
+      content.appendChild(createTextElement("code", "", email));
+      content.appendChild(createTextElement(
+        "span",
+        "generated-route-recipient",
+        `路由：${route.recipient}`,
+      ));
+      item.appendChild(content);
+      item.appendChild(createTextElement(
+        "span",
+        "generated-route-state",
+        reused ? "复用" : "新建",
+      ));
+    } else {
+      item.appendChild(createTextElement("code", "", email));
+    }
     item.appendChild(makeCopyButton(email, "邮箱地址"));
     list.appendChild(item);
   });
@@ -1719,18 +1751,54 @@ function renderGenerated(result) {
   renderIcons(output);
 }
 
+function setGenerationMode(mode) {
+  if (!["reserve", "mail-route"].includes(mode)) {
+    return;
+  }
+  state.generationMode = mode;
+  const mailRouteMode = mode === "mail-route";
+  byId("generate-mode-reserve").setAttribute("aria-pressed", String(!mailRouteMode));
+  byId("generate-mode-mail-route").setAttribute("aria-pressed", String(mailRouteMode));
+  byId("generate-recipient-field").hidden = !mailRouteMode;
+  byId("generate-recipient").required = mailRouteMode;
+  setText(
+    "generate-button-label",
+    mailRouteMode ? "建立发件路由" : "生成并保留",
+  );
+  const icon = byId("generate-button").querySelector("[data-lucide]");
+  icon.dataset.lucide = mailRouteMode ? "route" : "plus";
+  renderIcons(byId("generate-button"));
+}
+
 async function handleGenerate(event) {
   event.preventDefault();
   const button = byId("generate-button");
   const label = byId("generate-label").value.trim();
   const count = Number.parseInt(byId("generate-count").value, 10);
+  const mailRouteMode = state.generationMode === "mail-route";
+  const endpoint = mailRouteMode ? "/api/generate/mail-routes" : "/api/generate";
+  const body = { label, count, region: state.region };
+  if (mailRouteMode) {
+    body.recipient = byId("generate-recipient").value.trim();
+  }
   try {
-    const result = await withBusy(button, () => api("/api/generate", {
+    const result = await withBusy(button, () => api(endpoint, {
       method: "POST",
-      body: { label, count, region: state.region },
+      body,
     }));
     renderGenerated(result);
-    toast("生成完成", `成功保留 ${result.generated} 个地址`);
+    if (mailRouteMode) {
+      const routes = Array.isArray(result.routes) ? result.routes : [];
+      const reused = routes.filter((route) => route.reusedExistingAddress).length;
+      const created = routes.length - reused;
+      toast(
+        reused ? "发件路由已处理" : "发件路由已建立",
+        `新建 ${created} 个，复用 ${reused} 个隐藏地址`,
+        reused ? "warning" : "success",
+      );
+    } else {
+      toast("生成完成", `成功保留 ${result.generated} 个地址`);
+    }
     if (result.failures.length) {
       toast("部分请求失败", `${result.failures.length} 个地址未完成`, "error");
     }
@@ -2729,6 +2797,7 @@ function executeComposeCommand(button) {
 }
 
 function resetComposeForm() {
+  closeIcloudSendConfirmation();
   byId("compose-form").reset();
   releaseComposeInlineImages();
   byId("compose-rich-body").replaceChildren();
@@ -2822,6 +2891,7 @@ function closeCompose() {
   if (state.smtpSending) {
     return;
   }
+  closeIcloudSendConfirmation();
   const dialog = byId("compose-dialog");
   if (typeof dialog.close === "function") {
     dialog.close();
@@ -2843,7 +2913,252 @@ function setComposeSending(sending) {
   );
   byId("compose-rich-body").classList.remove("is-dragging");
   byId("send-email-button").classList.toggle("is-loading", sending);
+  const confirmationForm = byId("icloud-send-confirm-form");
+  confirmationForm.setAttribute("aria-busy", String(sending));
+  byId("icloud-send-back-button").disabled = sending;
+  setBusy(
+    byId("icloud-send-confirm-button"),
+    sending && byId("icloud-send-confirm-dialog").open,
+  );
   setComposeTransport(state.composeTransport, { force: true });
+}
+
+function clearIcloudSendConfirmation() {
+  state.composePendingIcloudSend = null;
+  setText("icloud-send-confirm-address", "-", "-");
+  setText("icloud-send-confirm-recipient", "-", "-");
+  setText("icloud-send-route-state", "Apple 已匹配发件地址");
+}
+
+function closeIcloudSendConfirmation() {
+  const dialog = byId("icloud-send-confirm-dialog");
+  if (dialog?.open) {
+    if (typeof dialog.close === "function") {
+      dialog.close();
+    } else {
+      dialog.removeAttribute("open");
+    }
+  }
+  clearIcloudSendConfirmation();
+}
+
+function showIcloudSendConfirmation(body, preview) {
+  state.composePendingIcloudSend = { body, preview };
+  setText("icloud-send-confirm-address", preview.sender, "-");
+  setText("icloud-send-confirm-recipient", preview.recipient, "-");
+  setText(
+    "icloud-send-route-state",
+    preview.reusedExistingAddress
+      ? "将复用该收件人的已有地址"
+      : "已为该收件人创建新地址",
+  );
+  const dialog = byId("icloud-send-confirm-dialog");
+  if (typeof dialog.showModal === "function") {
+    dialog.showModal();
+    byId("icloud-send-confirm-button").focus();
+    return;
+  }
+  const confirmed = window.confirm(
+    `隐藏发件地址：${preview.sender}\n收件人：${preview.recipient}\n\n确认发送？`,
+  );
+  if (confirmed) {
+    handleIcloudSendConfirmation(new Event("submit"));
+  } else {
+    clearIcloudSendConfirmation();
+  }
+}
+
+async function previewIcloudSend(body) {
+  const requestId = ++state.smtpSendRequestId;
+  let preview;
+  setComposeSending(true);
+  try {
+    preview = await api("/api/icloud/mail/preview", {
+      method: "POST",
+      body: {
+        to: body.to,
+        replyMessageId: body.replyMessageId,
+        region: body.region,
+      },
+    });
+  } catch (error) {
+    toast("无法确认隐藏地址", error.message, "error");
+    return false;
+  } finally {
+    if (requestId === state.smtpSendRequestId) {
+      setComposeSending(false);
+    }
+  }
+  if (requestId !== state.smtpSendRequestId) {
+    return false;
+  }
+  showIcloudSendConfirmation(body, preview);
+  return true;
+}
+
+function queueOutboundMailboxSync(requestId, attempt, delay) {
+  window.clearTimeout(state.outboundMailboxSyncTimer);
+  state.outboundMailboxSyncTimer = window.setTimeout(() => {
+    runOutboundMailboxSync(requestId, attempt);
+  }, delay);
+}
+
+async function runOutboundMailboxSync(requestId, attempt, busyRetries = 0) {
+  if (
+    requestId !== state.outboundMailboxSyncRequestId
+    || !state.inboxConfig?.configured
+  ) {
+    return;
+  }
+  if (state.inboxSyncing || state.messageBatchBusy || state.messageLoading) {
+    if (busyRetries < 15) {
+      state.outboundMailboxSyncTimer = window.setTimeout(() => {
+        runOutboundMailboxSync(requestId, attempt, busyRetries + 1);
+      }, 800);
+    }
+    return;
+  }
+
+  state.inboxSyncing = true;
+  updateMessageSelectionUi();
+  let syncResult = null;
+  let syncFailed = false;
+  try {
+    syncResult = await api("/api/inbox/sync", {
+      method: "POST",
+      body: { limit: 100 },
+    });
+    await Promise.all([
+      loadStatus(),
+      loadMessages({ preserveSelection: true, preserveExisting: true }),
+      loadRecentMessages(),
+    ]);
+  } catch (error) {
+    syncFailed = true;
+    if (attempt + 1 >= OUTBOUND_SYNC_RETRY_DELAYS.length) {
+      toast(
+        "邮件已发送，列表刷新延迟",
+        error.message || "后台会继续自动同步",
+        "warning",
+      );
+    }
+  } finally {
+    state.inboxSyncing = false;
+    updateMessageSelectionUi();
+  }
+
+  const sentCopyMissing = sentMailboxConfigured()
+    && Number(syncResult?.sentInserted || 0) === 0;
+  if (
+    requestId === state.outboundMailboxSyncRequestId
+    && attempt + 1 < OUTBOUND_SYNC_RETRY_DELAYS.length
+    && (syncFailed || sentCopyMissing)
+  ) {
+    queueOutboundMailboxSync(
+      requestId,
+      attempt + 1,
+      OUTBOUND_SYNC_RETRY_DELAYS[attempt + 1],
+    );
+  }
+}
+
+function scheduleOutboundMailboxSync() {
+  if (!state.inboxConfig?.configured) {
+    return;
+  }
+  const requestId = ++state.outboundMailboxSyncRequestId;
+  queueOutboundMailboxSync(requestId, 0, OUTBOUND_SYNC_RETRY_DELAYS[0]);
+}
+
+async function submitComposeMessage(body, { transport, preview = null }) {
+  const requestId = ++state.smtpSendRequestId;
+  let result;
+  setComposeSending(true);
+  try {
+    if (transport === "smtp") {
+      const richMode = state.composeMode === "html";
+      const [attachments, inlineImages] = await Promise.all([
+        serializeComposeAttachments(),
+        richMode ? serializeComposeInlineImages() : Promise.resolve([]),
+      ]);
+      body.attachments = attachments;
+      if (richMode) {
+        body.inlineImages = inlineImages;
+      }
+    }
+    const endpoint = transport === "icloud"
+      ? "/api/icloud/mail/send"
+      : "/api/smtp/send";
+    result = await api(endpoint, {
+      method: "POST",
+      body,
+    });
+  } catch (error) {
+    toast("操作未完成", error.message, "error");
+    if (error.code === "icloud_sender_changed") {
+      closeIcloudSendConfirmation();
+    }
+    return false;
+  } finally {
+    if (requestId === state.smtpSendRequestId) {
+      setComposeSending(false);
+    }
+  }
+  if (requestId !== state.smtpSendRequestId) {
+    return false;
+  }
+  if (transport === "smtp" && result.rejected) {
+    const rejected = Array.isArray(result.rejectedAddresses)
+      ? result.rejectedAddresses
+      : [];
+    const listed = rejected.slice(0, 3).join("、");
+    const remainder = rejected.length > 3 ? ` 等 ${rejected.length} 个地址` : "";
+    const detail = listed
+      ? `未接受：${listed}${remainder}`
+      : `${result.rejected} 个地址未被 SMTP 接受`;
+    toast(
+      "邮件部分发送成功",
+      `已接受 ${result.accepted} 个地址；${detail}。草稿已保留`,
+      "error",
+    );
+    return false;
+  }
+
+  const reusedExistingAddress = preview?.reusedExistingAddress
+    ?? result.reusedExistingAddress;
+  resetComposeForm();
+  closeCompose();
+  scheduleOutboundMailboxSync();
+  if (result.transport === "icloud") {
+    loadAddresses().catch((error) => toast("地址列表未刷新", error.message, "error"));
+    loadStatus().catch((error) => toast("状态未刷新", error.message, "error"));
+    if (!result.addressRecorded) {
+      toast(
+        "邮件已发送，本地记录失败",
+        `${result.sender || "隐藏地址"} 未写入本地地址列表，请同步 iCloud 地址`,
+        "warning",
+      );
+    } else if (reusedExistingAddress) {
+      toast("已复用隐藏地址", `已通过 ${result.sender} 发出`);
+    } else {
+      toast("已创建隐藏地址并发送", `${result.sender}，并已加入地址列表`);
+    }
+  } else {
+    toast("邮件已提交", `SMTP 已接受 ${result.accepted} 个收件地址`);
+  }
+  return true;
+}
+
+async function handleIcloudSendConfirmation(event) {
+  event.preventDefault();
+  if (state.smtpSending || !state.composePendingIcloudSend) {
+    return;
+  }
+  const { body, preview } = state.composePendingIcloudSend;
+  await submitComposeMessage(
+    { ...body, expectedSender: preview.sender },
+    { transport: "icloud", preview },
+  );
 }
 
 async function handleComposeSend(event) {
@@ -2866,10 +3181,11 @@ async function handleComposeSend(event) {
     return;
   }
   byId("compose-body-error").hidden = true;
+  const smtpMode = state.composeTransport === "smtp";
   const body = {
     to: byId("smtp-to").value.trim(),
-    cc: byId("smtp-cc").value.trim(),
-    bcc: byId("smtp-bcc").value.trim(),
+    cc: smtpMode ? byId("smtp-cc").value.trim() : "",
+    bcc: smtpMode ? byId("smtp-bcc").value.trim() : "",
     subject: byId("smtp-subject").value.trim(),
     body: plainBody,
   };
@@ -2880,73 +3196,11 @@ async function handleComposeSend(event) {
     body.replyMessageId = state.composeReplyMessageId;
   }
   body.region = state.region;
-  const requestId = ++state.smtpSendRequestId;
-  let result;
-  setComposeSending(true);
-  try {
-    if (state.composeTransport === "smtp") {
-      const [attachments, inlineImages] = await Promise.all([
-        serializeComposeAttachments(),
-        richMode ? serializeComposeInlineImages() : Promise.resolve([]),
-      ]);
-      body.attachments = attachments;
-      if (richMode) {
-        body.inlineImages = inlineImages;
-      }
-    }
-    const endpoint = state.composeTransport === "icloud"
-      ? "/api/icloud/mail/send"
-      : "/api/smtp/send";
-    result = await api(endpoint, {
-      method: "POST",
-      body,
-    });
-  } catch (error) {
-    toast("操作未完成", error.message, "error");
-    return;
-  } finally {
-    if (requestId === state.smtpSendRequestId) {
-      setComposeSending(false);
-    }
-  }
-  if (requestId !== state.smtpSendRequestId) {
+  if (state.composeTransport === "icloud") {
+    await previewIcloudSend(body);
     return;
   }
-  if (state.composeTransport === "smtp" && result.rejected) {
-    const rejected = Array.isArray(result.rejectedAddresses)
-      ? result.rejectedAddresses
-      : [];
-    const listed = rejected.slice(0, 3).join("、");
-    const remainder = rejected.length > 3 ? ` 等 ${rejected.length} 个地址` : "";
-    const detail = listed
-      ? `未接受：${listed}${remainder}`
-      : `${result.rejected} 个地址未被 SMTP 接受`;
-    toast(
-      "邮件部分发送成功",
-      `已接受 ${result.accepted} 个地址；${detail}。草稿已保留`,
-      "error",
-    );
-    return;
-  }
-  resetComposeForm();
-  closeCompose();
-  if (result.transport === "icloud") {
-    loadAddresses().catch((error) => toast("地址列表未刷新", error.message, "error"));
-    loadStatus().catch((error) => toast("状态未刷新", error.message, "error"));
-    if (!result.addressRecorded) {
-      toast(
-        "邮件已发送，本地记录失败",
-        `${result.sender || "隐藏地址"} 未写入本地地址列表，请同步 iCloud 地址`,
-        "warning",
-      );
-    } else if (result.reusedExistingAddress) {
-      toast("已复用隐藏地址", `已通过 ${result.sender} 发出`);
-    } else {
-      toast("已创建隐藏地址并发送", `${result.sender}，并已加入地址列表`);
-    }
-  } else {
-    toast("邮件已提交", `SMTP 已接受 ${result.accepted} 个收件地址`);
-  }
+  await submitComposeMessage(body, { transport: "smtp" });
 }
 
 function handleSmtpSecurityChange() {
@@ -3080,6 +3334,12 @@ function bindFilters() {
 }
 
 function bindActions() {
+  byId("generate-mode-reserve").addEventListener("click", () => {
+    setGenerationMode("reserve");
+  });
+  byId("generate-mode-mail-route").addEventListener("click", () => {
+    setGenerationMode("mail-route");
+  });
   byId("generate-form").addEventListener("submit", handleGenerate);
   byId("sync-icloud-button").addEventListener("click", handleCloudSync);
   byId("sync-inbox-button").addEventListener("click", handleInboxSync);
@@ -3112,6 +3372,23 @@ function bindActions() {
   byId("check-smtp-button").addEventListener("click", handleSmtpCheck);
   byId("smtp-security").addEventListener("change", handleSmtpSecurityChange);
   byId("compose-form").addEventListener("submit", handleComposeSend);
+  byId("icloud-send-confirm-form").addEventListener(
+    "submit",
+    handleIcloudSendConfirmation,
+  );
+  byId("icloud-send-back-button").addEventListener(
+    "click",
+    closeIcloudSendConfirmation,
+  );
+  byId("icloud-send-confirm-dialog").addEventListener("cancel", (event) => {
+    if (state.smtpSending) {
+      event.preventDefault();
+    }
+  });
+  byId("icloud-send-confirm-dialog").addEventListener(
+    "close",
+    clearIcloudSendConfirmation,
+  );
   byId("compose-close-button").addEventListener("click", closeCompose);
   byId("compose-cancel-button").addEventListener("click", closeCompose);
   byId("compose-transport-smtp").addEventListener("click", () => {
@@ -3213,6 +3490,7 @@ function bindActions() {
   document.querySelectorAll("[data-open-compose]").forEach((button) => {
     button.addEventListener("click", () => openCompose());
   });
+  setGenerationMode("reserve");
   setComposeMode("text", { sync: false });
   renderComposeAttachments();
   byId("export-button").addEventListener("click", handleExport);

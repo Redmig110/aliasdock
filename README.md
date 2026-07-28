@@ -18,10 +18,10 @@ IC-VeilMail turns the original Hide My Email command-line workflow into a comple
 
 ## Features
 
-- Generate and reserve iCloud Hide My Email addresses with labels.
+- Reserve aliases normally or establish labeled mail-route Hide My Email addresses in batches.
 - Sync existing aliases and edit labels in iCloud or only in the local database.
 - Track aliases as available, used, or trashed; permanently delete eligible cloud aliases after confirmation.
-- Sync inbox, sent, and junk mail through IMAP, keep the inbox current with IMAP IDLE, and extract verification codes locally.
+- Automatically sync inbox, sent, and junk mail through IMAP, use IMAP IDLE to trigger updates, and extract verification codes locally.
 - Search, inspect, select, move, and permanently delete mailbox messages.
 - Send new mail or reply from the matching Hide My Email address by reusing the saved iCloud web session.
 - Send plain-text or rich HTML mail with CC, BCC, attachments, and CID-backed inline images through a separately configured SMTP account.
@@ -78,14 +78,16 @@ Configure IMAP in **Settings** to receive forwarded mail. For iCloud Mail, use:
 - Junk folder: `Junk`
 - Trash folder: `Deleted Messages`
 
-The mail console can switch between **Inbox / Sent / Junk**. IMAP IDLE watches only the inbox; **Sync Mail** refreshes every configured folder. Sent and Junk are optional: leave either folder blank to disable that view, or enter the provider's actual folder name. Existing iCloud configurations migrate to `Sent Messages` and `Junk` automatically. iCloud automatically deletes messages from Junk after 30 days, as described in [Apple's iCloud Mail guide](https://support.apple.com/en-euro/guide/icloud/mm6b1a2ced/icloud).
+The mail console can switch between **Inbox / Sent / Junk**. IMAP IDLE watches the inbox; each change triggers a sync of every configured folder. A full-folder fallback sync also runs about every 60 seconds, and a successful send wakes the sync immediately. **Sync Mail** remains available for manual refresh. Sent and Junk are optional: leave either folder blank to disable that view, or enter the provider's actual folder name. Existing iCloud configurations migrate to `Sent Messages` and `Junk` automatically. iCloud automatically deletes messages from Junk after 30 days, as described in [Apple's iCloud Mail guide](https://support.apple.com/en-euro/guide/icloud/mm6b1a2ced/icloud).
 
 Apple stores Hide My Email Sent copies with the primary account and an internal relay address instead of the public hidden sender. IC-VeilMail records that local route when sending and can recover older messages during iCloud address sync from Apple's exact owner, relay, hidden-address, and recipient mapping. Unresolved messages remain unidentified instead of presenting the primary account as a hidden address.
 
 The compose window provides two outbound modes:
 
-- **Hide My Email** uses the saved iCloud Cookie, accepts exactly one recipient, and asks iCloud to create or reuse the recipient-specific hidden sender. The compose UI labels this behavior as **Auto Hide** because Apple does not expose an arbitrary existing-alias selector. After delivery, the sender is recorded locally when possible; a local write failure is reported without retrying the already-sent message. Replies use the Apple relay route stored with the received message and are checked against the original hidden address on the server.
+- **Hide My Email** uses the saved iCloud Cookie, accepts exactly one recipient, and asks iCloud to create or reuse the recipient-specific hidden sender. Before sending, the UI displays the exact hidden sender and recipient selected by Apple and requires confirmation. The server checks the address again during the actual send so a route change cannot pass silently. The compose UI labels this behavior as **Auto Hide** because Apple does not expose an arbitrary existing-alias selector. After delivery, the sender is recorded locally when possible; a local write failure is reported without retrying the already-sent message. Replies use the Apple relay route stored with the received message and are checked against the original hidden address on the server.
 - **SMTP** uses a separately configured mail account and supports CC, BCC, attachments, and inline images.
+
+The dashboard generator offers **Normal Reserve / Mail Route** modes. Normal reserve is subject to Apple's ordinary alias creation quota. Mail Route creates unique recipients from a base mailbox that supports `+tag` addressing, then asks Apple to create or reuse one mail-origin hidden address per route. It registers routes without delivering messages. These addresses are saved as used because each is already bound to its recipient route. Each request handles up to 50 routes; Apple's own rate limits still apply.
 
 Configure SMTP when you need the second mode:
 

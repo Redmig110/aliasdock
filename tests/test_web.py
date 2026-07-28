@@ -26,7 +26,11 @@ from hidemyemail_generator.inbox import (
     upsert_address,
     upsert_hme_outbound_route,
 )
-from hidemyemail_generator.icloud_mail import HiddenMailSender, ICloudMailDelivery
+from hidemyemail_generator.icloud_mail import (
+    HiddenMailSender,
+    HiddenMailSenderResult,
+    ICloudMailDelivery,
+)
 from hidemyemail_generator.outbox import (
     SmtpAttachment,
     SmtpDelivery,
@@ -145,7 +149,7 @@ class WebApplicationTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("<strong>IC-VeilMail</strong>", page)
         self.assertIn('data-lucide="cloud"', page)
         self.assertNotIn('data-lucide="shield-check"', page)
-        self.assertIn('/assets/favicon.svg?v=2.0.0-42', page)
+        self.assertIn("/assets/favicon.svg?v=2.0.0-42", page)
         self.assertIn('id="smtp-config-form"', page)
         self.assertIn('id="compose-dialog"', page)
         self.assertIn('id="compose-rich-body"', page)
@@ -156,6 +160,11 @@ class WebApplicationTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn('id="compose-transport-icloud"', page)
         self.assertIn(">自动隐藏</button>", page)
         self.assertIn("发送时由 Apple 创建或复用", page)
+        self.assertIn('id="icloud-send-confirm-dialog"', page)
+        self.assertIn('id="icloud-send-confirm-address"', page)
+        self.assertIn('id="generate-mode-reserve"', page)
+        self.assertIn('id="generate-mode-mail-route"', page)
+        self.assertIn('id="generate-recipient"', page)
         self.assertNotIn("iCloud 自动匹配", page)
         self.assertIn('id="message-detail-reply-button"', page)
         self.assertIn('id="message-detail-address-label"', page)
@@ -182,8 +191,8 @@ class WebApplicationTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn('data-mailbox="junk"', page)
         self.assertIn('id="message-resolution-dialog"', page)
         self.assertIn('id="message-detail-dialog"', page)
-        self.assertIn('/assets/app.css?v=2.0.0-42', page)
-        self.assertIn('/assets/app.js?v=2.0.0-42', page)
+        self.assertIn("/assets/app.css?v=2.0.0-44", page)
+        self.assertIn("/assets/app.js?v=2.0.0-44", page)
         self.assertIn('id="message-search"', page)
         self.assertIn('aria-label="搜索邮件"', page)
         self.assertIn('id="select-all-messages"', page)
@@ -200,8 +209,8 @@ class WebApplicationTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn('id="address-label-form"', page)
         self.assertIn('id="address-label-local-button"', page)
         self.assertIn('id="address-label-save-button"', page)
-        self.assertIn('仅本地', page)
-        self.assertIn('同步 iCloud', page)
+        self.assertIn("仅本地", page)
+        self.assertIn("同步 iCloud", page)
         self.assertIn('data-view="dashboard" aria-label="概览" title="概览"', page)
         self.assertIn('data-view="addresses" aria-label="地址" title="地址"', page)
         self.assertIn('data-view="inbox" aria-label="收件台" title="收件台"', page)
@@ -265,30 +274,39 @@ class WebApplicationTests(unittest.IsolatedAsyncioTestCase):
         response = await self.client.get("/assets/app.js")
         self.assertEqual(response.status, 200)
         script = await response.text()
-        self.assertIn('/api/addresses/label', script)
-        self.assertIn('/api/icloud/addresses/label', script)
-        self.assertIn('theme-toggle-label', script)
-        self.assertIn('handleComposeEditorPaste', script)
-        self.assertIn('handleComposeEditorDrop', script)
-        self.assertIn('body.inlineImages = inlineImages', script)
-        self.assertIn('result.reusedExistingAddress', script)
-        self.assertIn('loadAddresses().catch', script)
-        self.assertIn('statusLoadRequestId', script)
-        self.assertIn('addressLoadRequestId', script)
-        self.assertIn('邮件已发送，本地记录失败', script)
+        self.assertIn("/api/addresses/label", script)
+        self.assertIn("/api/icloud/addresses/label", script)
+        self.assertIn("theme-toggle-label", script)
+        self.assertIn("handleComposeEditorPaste", script)
+        self.assertIn("handleComposeEditorDrop", script)
+        self.assertIn("body.inlineImages = inlineImages", script)
+        self.assertIn("result.reusedExistingAddress", script)
+        self.assertIn("loadAddresses().catch", script)
+        self.assertIn("statusLoadRequestId", script)
+        self.assertIn("addressLoadRequestId", script)
+        self.assertIn("邮件已发送，本地记录失败", script)
         self.assertIn('params.set("box", state.mailbox)', script)
         self.assertIn('sentMailbox ? "隐私发件地址"', script)
-        self.assertNotIn('sentMailbox ? row.hme_address || row.sender', script)
-        self.assertIn('MESSAGE_VIEWER_URL', script)
-        self.assertIn('ic-veilmail:viewer-ready', script)
-        self.assertIn('ic-veilmail:viewer-rendered', script)
-        self.assertIn('ic-veilmail:render-message', script)
-        self.assertIn('messageDetailRemoteImages', script)
-        self.assertIn('messageDetailRemoteImageCount', script)
-        self.assertIn('&remote=1', script)
+        self.assertNotIn("sentMailbox ? row.hme_address || row.sender", script)
+        self.assertIn("MESSAGE_VIEWER_URL", script)
+        self.assertIn("ic-veilmail:viewer-ready", script)
+        self.assertIn("ic-veilmail:viewer-rendered", script)
+        self.assertIn("ic-veilmail:render-message", script)
+        self.assertIn("messageDetailRemoteImages", script)
+        self.assertIn("messageDetailRemoteImageCount", script)
+        self.assertIn("&remote=1", script)
         self.assertIn("imageProxyBase: `/api/messages/${encodeURIComponent", script)
-        self.assertIn('发件方可能获知图片已打开', script)
-        self.assertIn('detail?.body_html?.trim()', script)
+        self.assertIn("发件方可能获知图片已打开", script)
+        self.assertIn("detail?.body_html?.trim()", script)
+        self.assertIn("/api/generate/mail-routes", script)
+        self.assertIn("/api/icloud/mail/preview", script)
+        self.assertIn("expectedSender: preview.sender", script)
+        self.assertIn("cc: smtpMode ?", script)
+        self.assertIn("scheduleOutboundMailboxSync", script)
+        self.assertIn("OUTBOUND_SYNC_RETRY_DELAYS", script)
+        self.assertIn("runOutboundMailboxSync", script)
+        self.assertIn("generated-route-state", script)
+        self.assertIn('reused ? "复用" : "新建"', script)
 
     async def test_serves_isolated_message_viewer_with_restricted_policy(self):
         response = await self.client.get("/assets/message-viewer.html")
@@ -305,7 +323,7 @@ class WebApplicationTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("script-src 'unsafe-inline'", policy)
         self.assertEqual(response.headers["Cache-Control"], "no-store")
         page = await response.text()
-        self.assertIn('/assets/message-viewer.js?v=2.0.0-42', page)
+        self.assertIn("/assets/message-viewer.js?v=2.0.0-42", page)
 
         response = await self.client.get("/assets/message-viewer.html?remote=1")
         remote_policy = response.headers["Content-Security-Policy"]
@@ -316,25 +334,27 @@ class WebApplicationTests(unittest.IsolatedAsyncioTestCase):
         response = await self.client.get("/assets/message-viewer.js")
         script = await response.text()
         self.assertEqual(response.status, 200)
-        self.assertIn('event.source !== window.parent', script)
+        self.assertIn("event.source !== window.parent", script)
         self.assertIn('document.createElement("template")', script)
-        self.assertIn('document.write(result.html)', script)
-        self.assertIn('allowRemoteImages: event.data.allowRemoteImages === true', script)
-        self.assertIn('normalizeImageSource', script)
-        self.assertIn('normalizeImageProxyBase', script)
-        self.assertIn('proxyRemoteImage', script)
-        self.assertIn('isTrackingPixel', script)
-        self.assertIn('remoteImageCount', script)
-        self.assertIn('blockedRemoteImageCount', script)
+        self.assertIn("document.write(result.html)", script)
+        self.assertIn(
+            "allowRemoteImages: event.data.allowRemoteImages === true", script
+        )
+        self.assertIn("normalizeImageSource", script)
+        self.assertIn("normalizeImageProxyBase", script)
+        self.assertIn("proxyRemoteImage", script)
+        self.assertIn("isTrackingPixel", script)
+        self.assertIn("remoteImageCount", script)
+        self.assertIn("blockedRemoteImageCount", script)
         self.assertIn(
             'const imagePolicy = remoteImagesEnabled ? "data: \'self\'" : "data:"',
             script,
         )
-        self.assertIn('img:not([src]) { display: none !important; }', script)
-        self.assertIn('@media (max-width: 600px)', script)
-        self.assertIn('body * { box-sizing: border-box !important', script)
-        self.assertIn('overflow-x: auto !important', script)
-        self.assertIn('overflow-wrap: anywhere !important', script)
+        self.assertIn("img:not([src]) { display: none !important; }", script)
+        self.assertIn("@media (max-width: 600px)", script)
+        self.assertIn("body * { box-sizing: border-box !important", script)
+        self.assertIn("overflow-x: auto !important", script)
+        self.assertIn("overflow-wrap: anywhere !important", script)
 
     async def test_status_initializes_empty_local_store(self):
         response = await self.client.get("/api/status")
@@ -535,7 +555,7 @@ class WebApplicationTests(unittest.IsolatedAsyncioTestCase):
         active_config = self._save_inbox_config()
         full_body = "First line\n\nSecond line\n<script>alert('blocked')</script>"
         full_html = (
-            '<html><body><table><tr><td>First line</td></tr></table>'
+            "<html><body><table><tr><td>First line</td></tr></table>"
             '<a href="https://example.com/finish">Finish</a>'
             '<script>alert("blocked")</script></body></html>'
         )
@@ -793,6 +813,76 @@ class WebApplicationTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(response.status, 404)
                 self.assertEqual(detail["error"]["code"], "message_not_found")
 
+    async def test_previews_exact_hidden_address_for_tagged_recipient(self):
+        self.config.cookie_file.write_text(
+            "X-APPLE-WEBAUTH-USER=test; session=private",
+            encoding="utf-8",
+        )
+        route = HiddenMailSender(
+            address="hidden@icloud.com",
+            forward_to_address="person@icloud.com",
+            recipient_address="upie070+fijvj@gmail.com",
+            reply_to_address="tagged_route@icloud.com",
+            active=True,
+            reused_existing=False,
+        )
+        with (
+            patch(
+                "hidemyemail_generator.web.fetch_account_info",
+                new=AsyncMock(return_value={"validated": True}),
+            ),
+            patch(
+                "hidemyemail_generator.web.resolve_hidden_icloud_sender",
+                new=AsyncMock(return_value=route),
+            ) as resolver,
+        ):
+            response = await self.client.post(
+                "/api/icloud/mail/preview",
+                json={
+                    "to": "upie070+fijvj@gmail.com",
+                    "region": "global",
+                },
+            )
+
+        payload = await response.json()
+        self.assertEqual(response.status, 200)
+        self.assertEqual(payload["data"]["sender"], "hidden@icloud.com")
+        self.assertEqual(
+            payload["data"]["recipient"],
+            "upie070+fijvj@gmail.com",
+        )
+        self.assertFalse(payload["data"]["reusedExistingAddress"])
+        self.assertEqual(
+            resolver.await_args.kwargs["recipient"],
+            "upie070+fijvj@gmail.com",
+        )
+
+    async def test_hidden_send_requires_preview_confirmation(self):
+        self.config.cookie_file.write_text(
+            "X-APPLE-WEBAUTH-USER=test; session=private",
+            encoding="utf-8",
+        )
+        with patch(
+            "hidemyemail_generator.web.fetch_account_info",
+            new=AsyncMock(),
+        ) as account_fetch:
+            response = await self.client.post(
+                "/api/icloud/mail/send",
+                json={
+                    "to": "recipient@example.com",
+                    "subject": "Hello",
+                    "body": "Hi",
+                },
+            )
+
+        payload = await response.json()
+        self.assertEqual(response.status, 409)
+        self.assertEqual(
+            payload["error"]["code"],
+            "icloud_sender_confirmation_required",
+        )
+        account_fetch.assert_not_awaited()
+
     async def test_sends_with_hidden_address_from_saved_cookie(self):
         self.config.cookie_file.write_text(
             "X-APPLE-WEBAUTH-USER=test; session=private",
@@ -802,9 +892,7 @@ class WebApplicationTests(unittest.IsolatedAsyncioTestCase):
             "dsInfo": {"dsid": "123456"},
             "webservices": {
                 "mail": {"url": "https://p50-mailws.icloud.com"},
-                "premiummailsettings": {
-                    "url": "https://p118-maildomainws.icloud.com"
-                },
+                "premiummailsettings": {"url": "https://p118-maildomainws.icloud.com"},
             },
         }
         with (
@@ -817,7 +905,7 @@ class WebApplicationTests(unittest.IsolatedAsyncioTestCase):
                 new=AsyncMock(
                     return_value=ICloudMailDelivery(
                         sender="hidden@icloud.com",
-                        recipient="recipient@example.com",
+                        recipient="upie070+fijvj@gmail.com",
                         message_id="sent-guid",
                         reused_existing=False,
                         relay_address="recipient_route@icloud.com",
@@ -829,10 +917,13 @@ class WebApplicationTests(unittest.IsolatedAsyncioTestCase):
             response = await self.client.post(
                 "/api/icloud/mail/send",
                 json={
-                    "to": "recipient@example.com",
+                    "to": "upie070+fijvj@gmail.com",
+                    "cc": "",
+                    "bcc": "",
                     "subject": "Status update",
                     "body": "Delivery complete.",
                     "htmlBody": "<p>Delivery <strong>complete</strong>.</p>",
+                    "expectedSender": "hidden@icloud.com",
                 },
             )
 
@@ -843,7 +934,13 @@ class WebApplicationTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(payload["data"]["reusedExistingAddress"])
         self.assertTrue(payload["data"]["addressRecorded"])
         self.assertNotIn("private", str(payload))
-        self.assertEqual(sender.await_args.kwargs["recipient"], "recipient@example.com")
+        self.assertEqual(
+            sender.await_args.kwargs["recipient"],
+            "upie070+fijvj@gmail.com",
+        )
+        self.assertEqual(
+            sender.await_args.kwargs["expected_sender"], "hidden@icloud.com"
+        )
         self.assertIsNone(sender.await_args.kwargs["reply"])
         conn = connect_db(str(self.config.db_file))
         try:
@@ -861,7 +958,7 @@ class WebApplicationTests(unittest.IsolatedAsyncioTestCase):
             ).fetchone()
             self.assertIsNotNone(route)
             self.assertEqual(route["hme_address"], "hidden@icloud.com")
-            self.assertEqual(route["recipient"], "recipient@example.com")
+            self.assertEqual(route["recipient"], "upie070+fijvj@gmail.com")
         finally:
             conn.close()
 
@@ -921,6 +1018,7 @@ class WebApplicationTests(unittest.IsolatedAsyncioTestCase):
                     "replyMessageId": message_id,
                     "subject": "Re: Edited subject",
                     "body": "Reply body",
+                    "expectedSender": "hidden@icloud.com",
                 },
             )
 
@@ -935,7 +1033,9 @@ class WebApplicationTests(unittest.IsolatedAsyncioTestCase):
             ("<first@example.com>", "<current@example.com>"),
         )
 
-    async def test_hidden_address_reply_resolves_apple_relay_to_original_recipient(self):
+    async def test_hidden_address_reply_resolves_apple_relay_to_original_recipient(
+        self,
+    ):
         active_config = self._save_inbox_config()
         self.config.cookie_file.write_text(
             "X-APPLE-WEBAUTH-USER=test; session=private",
@@ -1003,6 +1103,7 @@ class WebApplicationTests(unittest.IsolatedAsyncioTestCase):
                     "replyMessageId": message_id,
                     "subject": "Re: Original subject",
                     "body": "Reply body",
+                    "expectedSender": "hidden@icloud.com",
                 },
             )
 
@@ -1114,6 +1215,7 @@ class WebApplicationTests(unittest.IsolatedAsyncioTestCase):
                     "to": "recipient@example.com",
                     "subject": "Status update",
                     "body": "Delivery complete.",
+                    "expectedSender": "hidden@icloud.com",
                 },
             )
 
@@ -1147,7 +1249,9 @@ class WebApplicationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(response.status, 400)
         self.assertEqual(payload["error"]["code"], "hme_single_recipient")
 
-    async def test_hidden_address_send_rejects_attachments_instead_of_dropping_them(self):
+    async def test_hidden_address_send_rejects_attachments_instead_of_dropping_them(
+        self,
+    ):
         self.config.cookie_file.write_text(
             "X-APPLE-WEBAUTH-USER=test",
             encoding="utf-8",
@@ -1962,7 +2066,7 @@ class WebApplicationTests(unittest.IsolatedAsyncioTestCase):
                     "subject": "Status update",
                     "body": "Delivery complete.",
                     "htmlBody": (
-                        '<p>Delivery <strong>complete</strong>.</p>'
+                        "<p>Delivery <strong>complete</strong>.</p>"
                         '<img src="cid:image-1@ic-veilmail.local" alt="diagram.png">'
                     ),
                     "attachments": [
@@ -1993,7 +2097,7 @@ class WebApplicationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(
             sender.call_args.kwargs["html_body"],
             (
-                '<p>Delivery <strong>complete</strong>.</p>'
+                "<p>Delivery <strong>complete</strong>.</p>"
                 '<img src="cid:image-1@ic-veilmail.local" alt="diagram.png">'
             ),
         )
@@ -2095,8 +2199,7 @@ class WebApplicationTests(unittest.IsolatedAsyncioTestCase):
                 "subject": "Status update",
                 "body": "Delivery complete.",
                 "htmlBody": (
-                    '<p>Delivery complete.</p>'
-                    '<img src="cid:image-1@ic-veilmail.local">'
+                    '<p>Delivery complete.</p><img src="cid:image-1@ic-veilmail.local">'
                 ),
                 "inlineImages": [image],
             },
@@ -2457,9 +2560,7 @@ class WebApplicationTests(unittest.IsolatedAsyncioTestCase):
             {"hme": email, "anonymousId": "anonymous-id", "label": "Cloud label"}
         ]
 
-        with patch(
-            "hidemyemail_generator.web.HideMyEmail", FailingMetadataHideMyEmail
-        ):
+        with patch("hidemyemail_generator.web.HideMyEmail", FailingMetadataHideMyEmail):
             response = await self.client.patch(
                 "/api/icloud/addresses/label",
                 json={"email": email, "label": "Rejected label", "region": "global"},
@@ -2633,6 +2734,105 @@ class WebApplicationTests(unittest.IsolatedAsyncioTestCase):
         addresses = (await response.json())["data"]["items"]
         self.assertEqual(len(addresses), 2)
         self.assertTrue(all(row["label"] == "checkout" for row in addresses))
+
+    async def test_generates_hidden_addresses_from_unique_mail_routes_without_sending(
+        self,
+    ):
+        self.config.cookie_file.write_text(
+            "X-APPLE-WEBAUTH-USER=test; session=private",
+            encoding="utf-8",
+        )
+
+        async def resolve_routes(_cookie, _region, _account_info, *, recipients):
+            return [
+                HiddenMailSenderResult(
+                    recipient,
+                    sender=HiddenMailSender(
+                        address=f"route-{index}@icloud.com",
+                        forward_to_address="person@icloud.com",
+                        recipient_address=recipient,
+                        reply_to_address=f"relay-{index}@icloud.com",
+                        active=True,
+                        reused_existing=index == 2,
+                    ),
+                )
+                for index, recipient in enumerate(recipients, start=1)
+            ]
+
+        with (
+            patch(
+                "hidemyemail_generator.web.fetch_account_info",
+                new=AsyncMock(return_value={"validated": True}),
+            ),
+            patch(
+                "hidemyemail_generator.web.resolve_hidden_icloud_sender_results",
+                new=AsyncMock(side_effect=resolve_routes),
+            ) as resolver,
+            patch(
+                "hidemyemail_generator.web.send_hidden_icloud_message",
+                new=AsyncMock(),
+            ) as sender,
+        ):
+            response = await self.client.post(
+                "/api/generate/mail-routes",
+                json={
+                    "label": "route-pool",
+                    "count": 2,
+                    "recipient": "upie070@gmail.com",
+                    "region": "global",
+                },
+            )
+
+        payload = await response.json()
+        self.assertEqual(response.status, 200)
+        self.assertEqual(payload["data"]["generated"], 2)
+        self.assertEqual(
+            payload["data"]["emails"],
+            ["route-1@icloud.com", "route-2@icloud.com"],
+        )
+        self.assertEqual(
+            [route["reusedExistingAddress"] for route in payload["data"]["routes"]],
+            [False, True],
+        )
+        tagged_recipients = resolver.await_args.kwargs["recipients"]
+        self.assertEqual(len(tagged_recipients), 2)
+        self.assertEqual(len(set(tagged_recipients)), 2)
+        for recipient in tagged_recipients:
+            self.assertRegex(
+                recipient,
+                r"^upie070\+veil-[0-9a-f]{12}@gmail\.com$",
+            )
+        sender.assert_not_awaited()
+
+        conn = connect_db(str(self.config.db_file))
+        try:
+            addresses = conn.execute(
+                """
+                SELECT email, label, state, source
+                FROM addresses
+                ORDER BY email
+                """
+            ).fetchall()
+            routes = conn.execute(
+                """
+                SELECT hme_address, recipient
+                FROM hme_outbound_routes
+                ORDER BY hme_address
+                """
+            ).fetchall()
+        finally:
+            conn.close()
+        self.assertEqual(
+            [tuple(row) for row in addresses],
+            [
+                ("route-1@icloud.com", "route-pool", "used", "icloud"),
+                ("route-2@icloud.com", "route-pool", "used", "icloud"),
+            ],
+        )
+        self.assertEqual(
+            [row["recipient"] for row in routes],
+            tagged_recipients,
+        )
 
     async def test_exports_csv_and_serves_only_known_files(self):
         response = await self.client.post("/api/export", json={})

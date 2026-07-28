@@ -8,9 +8,9 @@
     <meta name="theme-color" content="#f4f6f8">
     <title>IC-VeilMail | 本地控制台</title>
     <link rel="icon" href="/assets/favicon.svg?v=2.0.0-42" type="image/svg+xml">
-    <link rel="stylesheet" href="/assets/app.css?v=2.0.0-42">
+    <link rel="stylesheet" href="/assets/app.css?v=2.0.0-44">
     <script src="/assets/vendor/lucide.min.js" defer></script>
-    <script src="/assets/app.js?v=2.0.0-42" defer></script>
+    <script src="/assets/app.js?v=2.0.0-44" defer></script>
   </head>
   <body>
     <a class="skip-link" href="#main-content">跳到主要内容</a>
@@ -140,6 +140,10 @@
 
               <div class="generator-layout">
                 <form class="generator-form" id="generate-form">
+                  <div class="segmented-control generator-mode-toggle" role="group" aria-label="生成方式">
+                    <button id="generate-mode-reserve" type="button" aria-pressed="true">常规保留</button>
+                    <button id="generate-mode-mail-route" type="button" aria-pressed="false">发件路由</button>
+                  </div>
                   <label class="field field-grow" for="generate-label">
                     <span>标签</span>
                     <input id="generate-label" name="label" type="text" maxlength="160" autocomplete="off" placeholder="例如：product-signup" required>
@@ -148,9 +152,13 @@
                     <span>数量</span>
                     <input id="generate-count" name="count" type="number" min="1" max="50" value="1" inputmode="numeric" required>
                   </label>
+                  <label class="field generate-recipient-field" id="generate-recipient-field" for="generate-recipient" hidden>
+                    <span>基础收件邮箱</span>
+                    <input id="generate-recipient" name="recipient" type="email" maxlength="320" autocomplete="off" placeholder="name@example.com">
+                  </label>
                   <button class="button button-primary generate-button" id="generate-button" type="submit">
                     <i data-lucide="plus" aria-hidden="true"></i>
-                    <span>生成并保留</span>
+                    <span id="generate-button-label">生成并保留</span>
                   </button>
                 </form>
 
@@ -755,6 +763,40 @@
           <button class="button button-primary" id="send-email-button" type="submit">
             <i data-lucide="send" aria-hidden="true"></i>
             <span>发送</span>
+          </button>
+        </footer>
+      </form>
+    </dialog>
+
+    <dialog class="icloud-send-confirm-dialog" id="icloud-send-confirm-dialog" aria-labelledby="icloud-send-confirm-title">
+      <form id="icloud-send-confirm-form">
+        <header class="compose-header">
+          <div>
+            <span class="section-kicker">ICLOUD HIDE MY EMAIL</span>
+            <h2 id="icloud-send-confirm-title">确认隐藏地址</h2>
+          </div>
+        </header>
+        <div class="icloud-send-confirm-content">
+          <div class="icloud-send-route-state">
+            <i data-lucide="mail-check" aria-hidden="true"></i>
+            <span id="icloud-send-route-state">Apple 已匹配发件地址</span>
+          </div>
+          <dl class="icloud-send-confirm-details">
+            <div>
+              <dt>隐藏发件地址</dt>
+              <dd><code id="icloud-send-confirm-address">-</code></dd>
+            </div>
+            <div>
+              <dt>收件人</dt>
+              <dd id="icloud-send-confirm-recipient">-</dd>
+            </div>
+          </dl>
+        </div>
+        <footer class="compose-actions">
+          <button class="button button-secondary" id="icloud-send-back-button" type="button">返回修改</button>
+          <button class="button button-primary" id="icloud-send-confirm-button" type="submit">
+            <i data-lucide="send" aria-hidden="true"></i>
+            <span>确认发送</span>
           </button>
         </footer>
       </form>
