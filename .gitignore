@@ -26,5 +26,6 @@ cookie.txt
 cookies.txt
 cookies.txt.bak
 icloud_cookies.txt
+icloud_accounts.json
 **/.DS_Store
 *.spec

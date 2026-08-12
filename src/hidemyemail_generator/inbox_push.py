@@ -175,6 +175,7 @@ class InboxPushService:
         db_file: Path | str,
         on_event: PushEventCallback,
         *,
+        event_scope: str = "default",
         sync_limit: int = DEFAULT_PUSH_SYNC_LIMIT,
         idle_renew_seconds: float = DEFAULT_IDLE_RENEW_SECONDS,
         full_sync_seconds: float = DEFAULT_FULL_SYNC_SECONDS,
@@ -190,6 +191,7 @@ class InboxPushService:
             raise ValueError("Full mailbox sync interval must be positive")
         self.config_file = str(config_file)
         self.db_file = str(db_file)
+        self.event_scope = str(event_scope or "default")
         self.on_event = on_event
         self.sync_limit = sync_limit
         self.idle_renew_seconds = idle_renew_seconds
@@ -208,6 +210,7 @@ class InboxPushService:
         self._sync_reason_lock = threading.Lock()
         self._generation_lock = threading.Lock()
         self._mailbox_lock = threading.Lock()
+        self._path_lock = threading.Lock()
         self._generation = 0
         self._idle_mailbox: imaplib.IMAP4 | None = None
         self._sync_mailbox: imaplib.IMAP4 | None = None
@@ -251,6 +254,20 @@ class InboxPushService:
         self._reconnect_event.set()
         self._interrupt_mailboxes()
 
+    def reconfigure(
+        self,
+        config_file: Path | str,
+        db_file: Path | str,
+        *,
+        event_scope: str | None = None,
+    ) -> None:
+        with self._path_lock:
+            self.config_file = str(config_file)
+            self.db_file = str(db_file)
+            if event_scope is not None:
+                self.event_scope = str(event_scope)
+        self.request_reconnect()
+
     def request_sync(self, *, reason: str = "requested") -> None:
         with self._sync_reason_lock:
             self._sync_reason = reason or "requested"
@@ -261,13 +278,16 @@ class InboxPushService:
             config: InboxConfig | None = None
             try:
                 generation = self._current_generation()
-                config = self._config_loader(self.config_file)
+                config_file, db_file, event_scope = self._current_target()
+                config = self._config_loader(config_file)
                 return self._sync_locked(
                     config,
                     limit,
                     reason=reason,
                     drain=False,
                     generation=generation,
+                    db_file=db_file,
+                    event_scope=event_scope,
                 )
             except Exception as exc:
                 raise InboxPushSyncError(self._safe_error(exc, config)) from None
@@ -283,13 +303,16 @@ class InboxPushService:
             config: InboxConfig | None = None
             try:
                 generation = self._current_generation()
-                config = self._config_loader(self.config_file)
+                config_file, db_file, event_scope = self._current_target()
+                config = self._config_loader(config_file)
                 return self._sync_mailboxes_locked(
                     config,
                     limit,
                     reason=reason,
                     drain=drain,
                     generation=generation,
+                    db_file=db_file,
+                    event_scope=event_scope,
                 )
             except Exception as exc:
                 raise InboxPushSyncError(self._safe_error(exc, config)) from None
@@ -302,10 +325,17 @@ class InboxPushService:
         reason: str,
         drain: bool = False,
         generation: int | None = None,
+        db_file: str | None = None,
+        event_scope: str | None = None,
     ) -> MailboxSyncResult:
         with self._sync_lock:
             active_generation = (
                 self._current_generation() if generation is None else generation
+            )
+            _, current_db_file, current_event_scope = self._current_target()
+            active_db_file = db_file or current_db_file
+            active_event_scope = (
+                current_event_scope if event_scope is None else event_scope
             )
             return self._sync_mailboxes_locked(
                 config,
@@ -313,6 +343,8 @@ class InboxPushService:
                 reason=reason,
                 drain=drain,
                 generation=active_generation,
+                db_file=active_db_file,
+                event_scope=active_event_scope,
             )
 
     def _sync_mailboxes_locked(
@@ -323,12 +355,15 @@ class InboxPushService:
         reason: str,
         drain: bool,
         generation: int,
+        db_file: str,
+        event_scope: str,
     ) -> MailboxSyncResult:
         inbox = self._sync_folder_locked(
             config,
             limit,
             drain=drain,
             generation=generation,
+            db_file=db_file,
         )
         sent: list[dict] = []
         sent_error = None
@@ -343,6 +378,7 @@ class InboxPushService:
                     limit,
                     drain=drain,
                     generation=generation,
+                    db_file=db_file,
                 )
             except InboxSyncCancelledError:
                 raise
@@ -362,6 +398,7 @@ class InboxPushService:
                     limit,
                     drain=drain,
                     generation=generation,
+                    db_file=db_file,
                 )
             except InboxSyncCancelledError:
                 raise
@@ -381,7 +418,7 @@ class InboxPushService:
             event["sentError"] = sent_error
         if junk_error:
             event["junkError"] = junk_error
-        self._publish(event)
+        self._publish(event, event_scope=event_scope)
         return MailboxSyncResult(
             inbox=inbox,
             sent=sent,
@@ -398,10 +435,17 @@ class InboxPushService:
         reason: str,
         drain: bool = False,
         generation: int | None = None,
+        db_file: str | None = None,
+        event_scope: str | None = None,
     ) -> list[dict]:
         with self._sync_lock:
             active_generation = (
                 self._current_generation() if generation is None else generation
+            )
+            _, current_db_file, current_event_scope = self._current_target()
+            active_db_file = db_file or current_db_file
+            active_event_scope = (
+                current_event_scope if event_scope is None else event_scope
             )
             return self._sync_locked(
                 config,
@@ -409,6 +453,8 @@ class InboxPushService:
                 reason=reason,
                 drain=drain,
                 generation=active_generation,
+                db_file=active_db_file,
+                event_scope=active_event_scope,
             )
 
     def _sync_locked(
@@ -419,12 +465,15 @@ class InboxPushService:
         reason: str,
         drain: bool,
         generation: int,
+        db_file: str,
+        event_scope: str,
     ) -> list[dict]:
         inserted = self._sync_folder_locked(
             config,
             limit,
             drain=drain,
             generation=generation,
+            db_file=db_file,
         )
         self._publish(
             {
@@ -432,7 +481,8 @@ class InboxPushService:
                 "reason": reason,
                 "inserted": len(inserted),
                 "at": utc_now(),
-            }
+            },
+            event_scope=event_scope,
         )
         return inserted
 
@@ -443,6 +493,7 @@ class InboxPushService:
         *,
         drain: bool,
         generation: int,
+        db_file: str,
     ) -> list[dict]:
         inserted: list[dict] = []
         batches = MAX_DRAIN_BATCHES if drain else 1
@@ -450,7 +501,7 @@ class InboxPushService:
             self._raise_if_cancelled(generation)
             batch = self._sync_runner(
                 config,
-                db_file=self.db_file,
+                db_file=db_file,
                 limit=limit,
                 cancel_check=lambda: self._is_cancelled(generation),
                 mailbox_observer=self._set_sync_mailbox,
@@ -464,6 +515,10 @@ class InboxPushService:
     def _current_generation(self) -> int:
         with self._generation_lock:
             return self._generation
+
+    def _current_target(self) -> tuple[str, str, str]:
+        with self._path_lock:
+            return self.config_file, self.db_file, self.event_scope
 
     def _consume_sync_request(self) -> str | None:
         if not self._sync_request_event.is_set():
@@ -480,9 +535,18 @@ class InboxPushService:
         if self._is_cancelled(generation):
             raise InboxSyncCancelledError("IMAP push operation was cancelled")
 
-    def _publish(self, event: dict[str, object]) -> None:
+    def _publish(
+        self,
+        event: dict[str, object],
+        *,
+        event_scope: str | None = None,
+    ) -> None:
+        payload = dict(event)
+        payload["accountId"] = (
+            self._current_target()[2] if event_scope is None else event_scope
+        )
         try:
-            self.on_event(event)
+            self.on_event(payload)
         except Exception:
             LOGGER.exception("Failed to publish an IMAP push event")
 
@@ -492,6 +556,7 @@ class InboxPushService:
         *,
         error: str | None = None,
         retry_in: float | None = None,
+        event_scope: str | None = None,
     ) -> None:
         event: dict[str, object] = {
             "type": "inbox_status",
@@ -503,7 +568,7 @@ class InboxPushService:
             event["lastError"] = error
         if retry_in is not None:
             event["retryIn"] = round(retry_in, 1)
-        self._publish(event)
+        self._publish(event, event_scope=event_scope)
 
     def _safe_error(self, exc: Exception, config: InboxConfig | None) -> str:
         detail = str(exc).strip() or type(exc).__name__
@@ -536,9 +601,10 @@ class InboxPushService:
             config: InboxConfig | None = None
             mailbox: imaplib.IMAP4 | None = None
             try:
-                config = self._config_loader(self.config_file)
+                config_file, db_file, event_scope = self._current_target()
+                config = self._config_loader(config_file)
             except FileNotFoundError:
-                self._publish_status("unconfigured")
+                self._publish_status("unconfigured", event_scope=event_scope)
                 self._reconnect_event.wait(60.0)
                 continue
             except Exception as exc:
@@ -546,13 +612,14 @@ class InboxPushService:
                     "reconnecting",
                     error=self._safe_error(exc, None),
                     retry_in=retry_delay,
+                    event_scope=event_scope,
                 )
                 self._reconnect_event.wait(retry_delay)
                 retry_delay = min(retry_delay * 2, self.retry_max_seconds)
                 continue
 
             try:
-                self._publish_status("connecting")
+                self._publish_status("connecting", event_scope=event_scope)
                 mailbox = self._mailbox_factory(config)
                 self._set_idle_mailbox(mailbox)
                 self._raise_if_cancelled(generation)
@@ -562,8 +629,10 @@ class InboxPushService:
                     reason="connected",
                     drain=True,
                     generation=generation,
+                    db_file=db_file,
+                    event_scope=event_scope,
                 )
-                self._publish_status("connected")
+                self._publish_status("connected", event_scope=event_scope)
                 retry_delay = self.retry_initial_seconds
                 next_full_sync = self._monotonic() + self.full_sync_seconds
 
@@ -598,6 +667,8 @@ class InboxPushService:
                         reason=reason,
                         drain=True,
                         generation=generation,
+                        db_file=db_file,
+                        event_scope=event_scope,
                     )
                     next_full_sync = now + self.full_sync_seconds
             except InboxSyncCancelledError:
@@ -607,6 +678,7 @@ class InboxPushService:
                     self._publish_status(
                         "unsupported",
                         error=self._safe_error(exc, config),
+                        event_scope=event_scope,
                     )
                     self._reconnect_event.wait(300.0)
             except Exception as exc:
@@ -615,6 +687,7 @@ class InboxPushService:
                         "reconnecting",
                         error=self._safe_error(exc, config),
                         retry_in=retry_delay,
+                        event_scope=event_scope,
                     )
                     self._reconnect_event.wait(retry_delay)
                     retry_delay = min(retry_delay * 2, self.retry_max_seconds)
@@ -622,4 +695,4 @@ class InboxPushService:
                 self._set_idle_mailbox(None)
                 _close_mailbox(mailbox)
 
-        self._publish_status("stopped")
+        self._publish_status("stopped", event_scope=self._current_target()[2])

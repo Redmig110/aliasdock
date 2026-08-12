@@ -456,6 +456,50 @@ class InboxPushServiceTests(unittest.TestCase):
         idle_mailbox.shutdown.assert_called_once()
         sync_mailbox.shutdown.assert_called_once()
 
+    def test_reconfigure_uses_new_config_and_database_paths(self):
+        loaded_paths = []
+        synced_databases = []
+        events = []
+
+        def config_loader(path):
+            loaded_paths.append(path)
+            return self.config
+
+        def sync_runner(_config, **kwargs):
+            synced_databases.append(kwargs["db_file"])
+            return []
+
+        service = InboxPushService(
+            "primary/inbox.json",
+            "primary/mail.db",
+            events.append,
+            event_scope="primary",
+            config_loader=config_loader,
+            sync_runner=sync_runner,
+        )
+
+        service.sync_configured(10, reason="primary")
+        service.reconfigure(
+            "secondary/inbox.json",
+            "secondary/mail.db",
+            event_scope="secondary",
+        )
+        service.sync_configured(10, reason="secondary")
+
+        self.assertEqual(
+            loaded_paths,
+            ["primary/inbox.json", "secondary/inbox.json"],
+        )
+        self.assertEqual(
+            synced_databases,
+            ["primary/mail.db", "secondary/mail.db"],
+        )
+        self.assertEqual(
+            [event["accountId"] for event in events],
+            ["primary", "secondary"],
+        )
+        self.assertTrue(service._reconnect_event.is_set())
+
     def test_stop_interrupts_active_sync_and_waits_for_thread(self):
         sync_started = threading.Event()
         sync_interrupted = threading.Event()

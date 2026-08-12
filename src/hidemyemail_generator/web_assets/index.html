@@ -8,9 +8,9 @@
     <meta name="theme-color" content="#f4f6f8">
     <title>IC-VeilMail | 本地控制台</title>
     <link rel="icon" href="/assets/favicon.svg?v=2.0.0-42" type="image/svg+xml">
-    <link rel="stylesheet" href="/assets/app.css?v=2.0.0-44">
+    <link rel="stylesheet" href="/assets/app.css?v=2.0.0-52">
     <script src="/assets/vendor/lucide.min.js" defer></script>
-    <script src="/assets/app.js?v=2.0.0-45" defer></script>
+    <script src="/assets/app.js?v=2.0.0-49" defer></script>
   </head>
   <body>
     <a class="skip-link" href="#main-content">跳到主要内容</a>
@@ -68,6 +68,16 @@
             <h1 id="view-title">概览</h1>
           </div>
           <div class="topbar-actions">
+            <div class="account-switcher" id="account-switcher">
+              <i data-lucide="user-round" aria-hidden="true"></i>
+              <label class="sr-only" for="icloud-account-select">当前 iCloud 账户</label>
+              <select id="icloud-account-select" aria-label="当前 iCloud 账户">
+                <option value="default">主账户</option>
+              </select>
+              <button class="account-manage-button" id="manage-accounts-button" type="button" title="管理 iCloud 账户" aria-label="管理 iCloud 账户">
+                <i data-lucide="users-round" aria-hidden="true"></i>
+              </button>
+            </div>
             <div class="segmented-control region-control" aria-label="iCloud 区域">
               <button type="button" data-region="global" aria-pressed="true">全球</button>
               <button type="button" data-region="china" aria-pressed="false">中国大陆</button>
@@ -534,6 +544,81 @@
         <i data-lucide="settings-2" aria-hidden="true"></i><span>设置</span>
       </button>
     </nav>
+
+    <dialog class="account-manager-dialog" id="account-manager-dialog" aria-labelledby="account-manager-title">
+      <div class="account-manager-shell">
+        <header class="compose-header">
+          <div>
+            <span class="section-kicker">ACCOUNT WORKSPACES</span>
+            <h2 id="account-manager-title">管理 iCloud 账户</h2>
+          </div>
+          <button class="icon-button" id="account-manager-close-button" type="button" title="关闭账户管理" aria-label="关闭账户管理">
+            <i data-lucide="x" aria-hidden="true"></i>
+          </button>
+        </header>
+
+        <section class="account-manager-section" aria-labelledby="account-edit-title">
+          <div class="account-manager-section-heading">
+            <div>
+              <span>当前账户</span>
+              <h3 id="account-edit-title">主账户</h3>
+            </div>
+            <span class="settings-status is-configured" id="account-manager-count">1 / 5</span>
+          </div>
+          <form class="account-form-grid" id="account-edit-form">
+            <label class="field" for="account-edit-label">
+              <span>账户名称</span>
+              <input id="account-edit-label" name="label" type="text" maxlength="80" autocomplete="off" required>
+            </label>
+            <label class="field" for="account-edit-region">
+              <span>iCloud 区域</span>
+              <select id="account-edit-region" name="region">
+                <option value="global">全球</option>
+                <option value="china">中国大陆</option>
+              </select>
+            </label>
+            <div class="account-form-actions">
+              <button class="button button-danger" id="account-delete-button" type="button" hidden>
+                <i data-lucide="trash-2" aria-hidden="true"></i>
+                <span>删除账户</span>
+              </button>
+              <button class="button button-primary" id="account-save-button" type="submit">
+                <i data-lucide="save" aria-hidden="true"></i>
+                <span>保存更改</span>
+              </button>
+            </div>
+          </form>
+        </section>
+
+        <section class="account-manager-section account-create-section" aria-labelledby="account-create-title">
+          <div class="account-manager-section-heading">
+            <div>
+              <span>新增工作区</span>
+              <h3 id="account-create-title">添加 iCloud 账户</h3>
+            </div>
+          </div>
+          <form class="account-form-grid" id="account-create-form">
+            <label class="field" for="account-create-label">
+              <span>账户名称</span>
+              <input id="account-create-label" name="label" type="text" maxlength="80" autocomplete="off" placeholder="例如：工作账户" required>
+            </label>
+            <label class="field" for="account-create-region">
+              <span>iCloud 区域</span>
+              <select id="account-create-region" name="region">
+                <option value="global">全球</option>
+                <option value="china">中国大陆</option>
+              </select>
+            </label>
+            <div class="account-form-actions account-create-actions">
+              <button class="button button-primary" id="account-create-button" type="submit">
+                <i data-lucide="user-round-plus" aria-hidden="true"></i>
+                <span>添加并切换</span>
+              </button>
+            </div>
+          </form>
+        </section>
+      </div>
+    </dialog>
 
     <dialog class="confirm-dialog" id="confirm-dialog" aria-labelledby="confirm-title" aria-describedby="confirm-message">
       <form method="dialog">

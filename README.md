@@ -64,6 +64,12 @@ Cookie capture uses a dedicated browser profile. It does not read your everyday 
 
 The saved Cookie is reused automatically. You do not need to sign in for every send; browser capture is only needed again after Apple expires or revokes the web session, or requests additional verification.
 
+### Multiple iCloud Accounts
+
+Use the account selector in the top bar to manage and switch between up to five iCloud accounts in one interface. The adjacent account-management button adds, renames, or removes non-primary accounts and keeps the global/China region setting account-specific.
+
+Existing data remains attached to the protected **Primary account**. New accounts are stored under `accounts/<account-id>/` inside the selected data directory. Each account has its own Cookie, browser profile, alias database, inbox messages, IMAP/SMTP settings, and exports. Switching accounts also rebinds the live inbox service to that account's files.
+
 ## Inbox And Sending
 
 Configure IMAP in **Settings** to receive forwarded mail. For iCloud Mail, use:
@@ -88,6 +94,8 @@ The compose window provides two outbound modes:
 - **SMTP** uses a separately configured mail account and supports CC, BCC, attachments, and inline images.
 
 The dashboard generator offers **Normal Reserve / Mail Route** modes. Normal reserve is subject to Apple's ordinary alias creation quota. Mail Route creates unique recipients from a base mailbox that supports `+tag` addressing, then asks Apple to create or reuse one mail-origin hidden address per route. It registers routes without delivering messages. These addresses are saved as used because each is already bound to its recipient route. Each request handles up to 50 routes; Apple's own rate limits still apply.
+
+Mail Route and Auto Hide sending require an enabled iCloud Mail mailbox. In Hide My Email settings, set **Forward To** to the account's `@icloud.com` address or an iCloud custom-domain address; Apple rejects outbound route registration when forwarding only to a third-party mailbox. See [Apple's iCloud.com Hide My Email guide](https://support.apple.com/en-us/guide/icloud/mmca4d729d79/icloud).
 
 Configure SMTP when you need the second mode:
 

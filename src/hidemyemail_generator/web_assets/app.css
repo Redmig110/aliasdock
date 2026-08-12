@@ -109,6 +109,11 @@ input[type="checkbox"] {
   cursor: pointer;
 }
 
+select option {
+  background-color: var(--surface-raised);
+  color: var(--text);
+}
+
 button:disabled,
 input:disabled,
 textarea:disabled,
@@ -409,6 +414,71 @@ select {
   gap: 10px;
 }
 
+.account-switcher {
+  display: grid;
+  width: clamp(210px, 20vw, 280px);
+  height: 44px;
+  min-width: 0;
+  grid-template-columns: 18px minmax(0, 1fr) 40px;
+  align-items: center;
+  gap: 8px;
+  padding-left: 12px;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius);
+  background: var(--surface);
+  color: var(--text-soft);
+  transition:
+    border-color 160ms ease,
+    box-shadow 160ms ease;
+}
+
+.account-switcher:focus-within {
+  border-color: var(--primary);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--primary) 16%, transparent);
+}
+
+.account-switcher > .lucide {
+  width: 17px;
+  height: 17px;
+  color: var(--primary);
+}
+
+.account-switcher select {
+  width: 100%;
+  min-width: 0;
+  height: 42px;
+  padding: 0 4px;
+  border: 0;
+  outline: 0;
+  background: transparent;
+  color: var(--text);
+  font-size: 12px;
+  font-weight: 700;
+  text-overflow: ellipsis;
+}
+
+.account-manage-button {
+  display: grid;
+  width: 40px;
+  height: 42px;
+  padding: 0;
+  place-items: center;
+  border: 0;
+  border-left: 1px solid var(--border);
+  background: transparent;
+  color: var(--text-muted);
+}
+
+.account-manage-button:hover:not(:disabled) {
+  background: var(--surface-subtle);
+  color: var(--primary);
+}
+
+.account-manage-button .lucide {
+  width: 17px;
+  height: 17px;
+}
+
 .segmented-control {
   display: inline-grid;
   grid-auto-columns: 1fr;
@@ -690,13 +760,14 @@ select {
 .generator-layout {
   display: grid;
   grid-template-columns: minmax(420px, 0.92fr) minmax(340px, 1.08fr);
+  align-items: stretch;
   min-height: 204px;
 }
 
 .generator-form {
   display: grid;
   grid-template-columns: minmax(0, 1fr) 94px;
-  align-content: center;
+  align-content: start;
   gap: 16px 12px;
   padding: 28px;
   border-right: 1px solid var(--border);
@@ -905,9 +976,12 @@ html[data-theme="dark"] .button-primary {
   display: flex;
   min-width: 0;
   min-height: 204px;
+  max-height: clamp(420px, 55vh, 620px);
   align-items: stretch;
   padding: 16px 20px;
   overflow: auto;
+  overscroll-behavior: contain;
+  scrollbar-gutter: stable;
 }
 
 .empty-state,
@@ -1590,7 +1664,7 @@ code.cell-primary {
     "icloud imap"
     "smtp smtp";
   grid-template-columns: repeat(2, minmax(0, 1fr));
-  align-items: start;
+  align-items: stretch;
   gap: 24px;
 }
 
@@ -1604,6 +1678,25 @@ code.cell-primary {
 
 .settings-section-smtp {
   grid-area: smtp;
+}
+
+@media (min-width: 1161px) {
+  .settings-section-icloud {
+    display: grid;
+    grid-template-rows: auto minmax(0, 1fr) auto;
+  }
+
+  .settings-section-icloud .stacked-form {
+    grid-template-rows: minmax(0, 1fr) auto;
+  }
+
+  .settings-section-icloud .field[for="cookie-content"] {
+    min-height: 0;
+  }
+
+  .settings-section-icloud #cookie-content {
+    flex: 1;
+  }
 }
 
 .stacked-form {
@@ -1741,6 +1834,7 @@ code.cell-primary {
 .message-detail-dialog,
 .address-label-dialog,
 .icloud-send-confirm-dialog,
+.account-manager-dialog,
 .compose-dialog {
   width: min(420px, calc(100vw - 32px));
   padding: 0;
@@ -1756,6 +1850,7 @@ code.cell-primary {
 .message-detail-dialog::backdrop,
 .address-label-dialog::backdrop,
 .icloud-send-confirm-dialog::backdrop,
+.account-manager-dialog::backdrop,
 .compose-dialog::backdrop {
   background: rgba(8, 12, 16, 0.5);
   backdrop-filter: blur(3px);
@@ -1767,6 +1862,78 @@ code.cell-primary {
 
 .icloud-send-confirm-dialog {
   width: min(520px, calc(100vw - 32px));
+}
+
+.account-manager-dialog {
+  width: min(640px, calc(100vw - 32px));
+  max-height: calc(100vh - 32px);
+  overflow: hidden;
+}
+
+.account-manager-shell {
+  display: flex;
+  max-height: calc(100vh - 32px);
+  flex-direction: column;
+  overflow-y: auto;
+}
+
+.account-manager-section {
+  display: grid;
+  gap: 18px;
+  padding: 20px;
+}
+
+.account-manager-section + .account-manager-section {
+  border-top: 1px solid var(--border);
+}
+
+.account-create-section {
+  background: var(--surface-subtle);
+}
+
+.account-manager-section-heading {
+  display: flex;
+  min-width: 0;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 16px;
+}
+
+.account-manager-section-heading > div {
+  min-width: 0;
+}
+
+.account-manager-section-heading span:not(.settings-status) {
+  color: var(--text-muted);
+  font-size: 11px;
+  font-weight: 700;
+  text-transform: uppercase;
+}
+
+.account-manager-section-heading h3 {
+  overflow: hidden;
+  margin: 4px 0 0;
+  font-size: 15px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.account-form-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(150px, 0.55fr);
+  gap: 16px;
+}
+
+.account-form-actions {
+  display: flex;
+  grid-column: 1 / -1;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 10px;
+}
+
+.account-form-actions .button-danger {
+  margin-right: auto;
 }
 
 .icloud-send-confirm-dialog form {
@@ -2773,7 +2940,7 @@ code.cell-primary {
 
 @media (max-width: 700px) {
   :root {
-    --topbar-height: 134px;
+    --topbar-height: 180px;
   }
 
   .app-shell {
@@ -2792,12 +2959,18 @@ code.cell-primary {
   }
 
   .topbar-actions {
+    display: grid;
     width: 100%;
-    justify-content: space-between;
+    grid-template-columns: minmax(0, 1fr) auto;
+  }
+
+  .account-switcher {
+    width: 100%;
+    grid-column: 1 / -1;
   }
 
   .service-status {
-    max-width: 48%;
+    max-width: 100%;
     overflow: hidden;
     text-overflow: ellipsis;
   }
@@ -2850,6 +3023,7 @@ code.cell-primary {
   }
 
   .generation-output {
+    max-height: 60vh;
     padding: 14px;
   }
 
@@ -3056,14 +3230,24 @@ code.cell-primary {
   .message-detail-dialog,
   .address-label-dialog,
   .icloud-send-confirm-dialog,
+  .account-manager-dialog,
   .compose-dialog {
     width: calc(100vw - 20px);
     max-height: calc(100dvh - 20px);
   }
 
   .message-detail-shell,
+  .account-manager-shell,
   .compose-dialog form {
     max-height: calc(100dvh - 20px);
+  }
+
+  .account-form-grid {
+    grid-template-columns: 1fr;
+  }
+
+  .account-form-actions {
+    grid-column: auto;
   }
 
   .message-detail-header,

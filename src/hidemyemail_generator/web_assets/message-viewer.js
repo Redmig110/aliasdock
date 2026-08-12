@@ -30,7 +30,7 @@ const BLOCKED_TAGS = new Set([
   "VIDEO",
 ]);
 const DATA_IMAGE_RE = /^data:image\/(?:gif|jpe?g|png|webp);base64,[a-z0-9+/=\s]+$/i;
-const IMAGE_PROXY_RE = /^\/api\/messages\/[1-9]\d*\/image$/;
+const IMAGE_PROXY_RE = /^\/api\/messages\/[1-9]\d*\/image(?:\?account=(?:default|[0-9a-f]{16}))?$/;
 
 function normalizeLink(value) {
   const candidate = String(value || "").trim();
@@ -70,7 +70,8 @@ function normalizeImageProxyBase(value) {
 }
 
 function proxyRemoteImage(source, imageProxyBase) {
-  return `${imageProxyBase}?url=${encodeURIComponent(source.value)}`;
+  const separator = imageProxyBase.includes("?") ? "&" : "?";
+  return `${imageProxyBase}${separator}url=${encodeURIComponent(source.value)}`;
 }
 
 function imageDimension(element, name) {

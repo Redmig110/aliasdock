@@ -3,6 +3,7 @@ import base64
 import json
 import socket
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 from unittest.mock import ANY, AsyncMock, MagicMock, patch
@@ -31,7 +32,10 @@ from hidemyemail_generator.icloud_mail import (
     HiddenMailSenderResult,
     ICloudMailAttachment,
     ICloudMailDelivery,
+    ICloudMailError,
 )
+from hidemyemail_generator.inbox_push import MailboxSyncResult
+from hidemyemail_generator.main import load_cookie_context
 from hidemyemail_generator.outbox import (
     SmtpAttachment,
     SmtpDelivery,
@@ -39,9 +43,12 @@ from hidemyemail_generator.outbox import (
     load_smtp_config,
 )
 from hidemyemail_generator.web import (
+    ICLOUD_ACCOUNT_RUNTIME_LOCK_KEY,
+    ICLOUD_ACCOUNT_STORE_KEY,
     INBOX_EVENT_BROKER_KEY,
     ApiError,
     InboxEventBroker,
+    ICloudAccountStore,
     WebConfig,
     _fetch_remote_message_image,
     _resolve_public_image_host,
@@ -193,8 +200,8 @@ class WebApplicationTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn('data-mailbox="junk"', page)
         self.assertIn('id="message-resolution-dialog"', page)
         self.assertIn('id="message-detail-dialog"', page)
-        self.assertIn("/assets/app.css?v=2.0.0-44", page)
-        self.assertIn("/assets/app.js?v=2.0.0-45", page)
+        self.assertIn("/assets/app.css?v=2.0.0-52", page)
+        self.assertIn("/assets/app.js?v=2.0.0-49", page)
         self.assertIn('id="message-search"', page)
         self.assertIn('aria-label="搜索邮件"', page)
         self.assertIn('id="select-all-messages"', page)
@@ -217,6 +224,10 @@ class WebApplicationTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn('data-view="addresses" aria-label="地址" title="地址"', page)
         self.assertIn('data-view="inbox" aria-label="收件台" title="收件台"', page)
         self.assertIn('data-view="settings" aria-label="设置" title="设置"', page)
+        self.assertIn('id="icloud-account-select"', page)
+        self.assertIn('id="manage-accounts-button"', page)
+        self.assertIn('id="account-manager-dialog"', page)
+        self.assertIn('id="account-create-form"', page)
 
     async def test_serves_generic_cloud_favicon(self):
         response = await self.client.get("/assets/favicon.svg")
@@ -266,6 +277,33 @@ class WebApplicationTests(unittest.IsolatedAsyncioTestCase):
         self.assertRegex(
             stylesheet,
             r"(?s)#cookie-content\s*\{[^}]*min-height:\s*196px;",
+        )
+        self.assertRegex(
+            stylesheet,
+            r"(?s)\.settings-grid\s*\{[^}]*align-items:\s*stretch;",
+        )
+        self.assertRegex(
+            stylesheet,
+            r"(?s)@media \(min-width: 1161px\).*?"
+            r"\.settings-section-icloud\s*\{[^}]*"
+            r"grid-template-rows:\s*auto minmax\(0,\s*1fr\) auto;.*?"
+            r"\.settings-section-icloud #cookie-content\s*\{[^}]*flex:\s*1;",
+        )
+        self.assertRegex(
+            stylesheet,
+            r"(?s)select option\s*\{[^}]*background-color:\s*"
+            r"var\(--surface-raised\);[^}]*color:\s*var\(--text\);",
+        )
+        self.assertRegex(
+            stylesheet,
+            r"(?s)\.generator-form\s*\{[^}]*align-content:\s*start;",
+        )
+        self.assertRegex(
+            stylesheet,
+            r"(?s)\.generation-output\s*\{[^}]*max-height:\s*"
+            r"clamp\(420px,\s*55vh,\s*620px\);[^}]*"
+            r"overscroll-behavior:\s*contain;[^}]*"
+            r"scrollbar-gutter:\s*stable;",
         )
         self.assertRegex(
             stylesheet,
@@ -320,6 +358,26 @@ class WebApplicationTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("runOutboundMailboxSync", script)
         self.assertIn("generated-route-state", script)
         self.assertIn('reused ? "复用" : "新建"', script)
+        self.assertIn('request.headers["X-IC-VeilMail-Account"]', script)
+        self.assertIn("switchAccount(accountId)", script)
+        self.assertIn("resetAccountScopedState()", script)
+        self.assertIn("/api/accounts/active", script)
+        self.assertIn("/api/events?account=", script)
+        self.assertIn("accountEpoch", script)
+        self.assertIn("accountMutationCount", script)
+        self.assertIn("resetGeneratedOutput", script)
+        self.assertIn("state.smtpSendRequestId += 1", script)
+        self.assertIn("state.inboxEventSource?.close()", script)
+        self.assertRegex(
+            script,
+            r"(?s)async function openReplyFromRow\(row\).*?"
+            r"captureAccountContext\(\).*?isCurrentAccountContext\(context\)",
+        )
+        self.assertRegex(
+            script,
+            r"(?s)async function refreshInboxFromPush\(\).*?"
+            r"captureAccountContext\(\).*?isCurrentAccountContext\(context\)",
+        )
 
     async def test_serves_isolated_message_viewer_with_restricted_policy(self):
         response = await self.client.get("/assets/message-viewer.html")
@@ -336,7 +394,7 @@ class WebApplicationTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("script-src 'unsafe-inline'", policy)
         self.assertEqual(response.headers["Cache-Control"], "no-store")
         page = await response.text()
-        self.assertIn("/assets/message-viewer.js?v=2.0.0-42", page)
+        self.assertIn("/assets/message-viewer.js?v=2.0.0-43", page)
 
         response = await self.client.get("/assets/message-viewer.html?remote=1")
         remote_policy = response.headers["Content-Security-Policy"]
@@ -380,6 +438,524 @@ class WebApplicationTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(payload["data"]["inbox"]["configured"])
         self.assertFalse(payload["data"]["smtp"]["configured"])
         self.assertEqual(payload["data"]["inboxPush"]["status"], "disabled")
+        self.assertEqual(payload["data"]["accounts"]["activeId"], "default")
+        self.assertEqual(payload["data"]["accounts"]["maxAccounts"], 5)
+        self.assertEqual(
+            payload["data"]["accounts"]["accounts"],
+            [
+                {
+                    "id": "default",
+                    "label": "主账户",
+                    "region": "global",
+                    "appleId": "",
+                    "displayName": "",
+                    "configured": False,
+                    "protected": True,
+                }
+            ],
+        )
+
+    async def test_account_check_retries_transient_icloud_connection_failure(self):
+        self.config.cookie_file.write_text(
+            "X-APPLE-WEBAUTH-USER=test; session=private",
+            encoding="utf-8",
+        )
+        account = {
+            "dsInfo": {
+                "appleId": "person@example.com",
+                "fullName": "Example Person",
+                "isHideMyEmailFeatureAvailable": True,
+            },
+            "userPartition": 42,
+            "detectedMaildomainHost": "p42-maildomainws.icloud.com",
+        }
+        with (
+            patch(
+                "hidemyemail_generator.web.fetch_account_info",
+                new=AsyncMock(
+                    side_effect=[
+                        aiohttp.ClientConnectionError("connection reset"),
+                        account,
+                    ]
+                ),
+            ) as account_fetch,
+            patch(
+                "hidemyemail_generator.web.asyncio.sleep",
+                new=AsyncMock(),
+            ) as retry_sleep,
+        ):
+            response = await self.client.post(
+                "/api/account/check",
+                json={"region": "global"},
+            )
+
+        payload = await response.json()
+        self.assertEqual(response.status, 200)
+        self.assertEqual(payload["data"]["appleId"], "person@example.com")
+        self.assertEqual(account_fetch.await_count, 2)
+        retry_sleep.assert_awaited_once_with(0.4)
+
+    async def test_account_check_maps_persistent_icloud_connection_failure(self):
+        self.config.cookie_file.write_text(
+            "X-APPLE-WEBAUTH-USER=test; session=private",
+            encoding="utf-8",
+        )
+        with (
+            patch(
+                "hidemyemail_generator.web.fetch_account_info",
+                new=AsyncMock(
+                    side_effect=aiohttp.ClientConnectionError("connection reset")
+                ),
+            ) as account_fetch,
+            patch(
+                "hidemyemail_generator.web.asyncio.sleep",
+                new=AsyncMock(),
+            ) as retry_sleep,
+        ):
+            response = await self.client.post(
+                "/api/account/check",
+                json={"region": "global"},
+            )
+
+        payload = await response.json()
+        self.assertEqual(response.status, 502)
+        self.assertEqual(payload["error"]["code"], "icloud_account_unavailable")
+        self.assertEqual(payload["error"]["message"], "无法连接 iCloud，请检查网络后重试")
+        self.assertEqual(account_fetch.await_count, 3)
+        self.assertEqual(retry_sleep.await_count, 2)
+
+    async def test_account_check_does_not_retry_cookie_read_failure(self):
+        self.config.cookie_file.write_text(
+            "X-APPLE-WEBAUTH-USER=test; session=private",
+            encoding="utf-8",
+        )
+        with (
+            patch(
+                "hidemyemail_generator.web.fetch_account_info",
+                new=AsyncMock(side_effect=PermissionError("access denied")),
+            ) as account_fetch,
+            patch(
+                "hidemyemail_generator.web.asyncio.sleep",
+                new=AsyncMock(),
+            ) as retry_sleep,
+        ):
+            response = await self.client.post(
+                "/api/account/check",
+                json={"region": "global"},
+            )
+
+        payload = await response.json()
+        self.assertEqual(response.status, 409)
+        self.assertEqual(payload["error"]["code"], "cookie_unreadable")
+        account_fetch.assert_awaited_once()
+        retry_sleep.assert_not_awaited()
+
+    async def test_creates_account_and_keeps_cookie_address_and_message_data_isolated(self):
+        primary_cookie = "X-APPLE-WEBAUTH-USER=primary; session=one"
+        secondary_cookie = "X-APPLE-WEBAUTH-USER=secondary; session=two"
+        self.config.cookie_file.write_text(primary_cookie, encoding="utf-8")
+        primary_db = connect_db(str(self.config.db_file))
+        try:
+            upsert_address(primary_db, "primary@icloud.com", label="Primary")
+            primary_db.execute(
+                """
+                INSERT INTO messages(
+                    account_key, folder, uid, uid_validity, sender, recipients,
+                    hme_address, subject, body_preview, created_at
+                )
+                VALUES ('primary-key', 'INBOX', '1', '1', 'sender@example.com',
+                        'primary@icloud.com', 'primary@icloud.com', 'Primary mail',
+                        'Primary body', '2026-08-08T00:00:00+00:00')
+                """
+            )
+            primary_db.commit()
+        finally:
+            primary_db.close()
+
+        response = await self.client.post(
+            "/api/accounts",
+            json={"label": "工作账户", "region": "china"},
+        )
+        payload = await response.json()
+        self.assertEqual(response.status, 201)
+        secondary_id = payload["data"]["account"]["id"]
+        self.assertEqual(payload["data"]["activeId"], secondary_id)
+        account_headers = {"X-IC-VeilMail-Account": secondary_id}
+
+        response = await self.client.get("/api/status", headers=account_headers)
+        secondary_status = (await response.json())["data"]
+        self.assertEqual(secondary_status["region"], "china")
+        self.assertEqual(secondary_status["counts"]["addresses"], 0)
+        self.assertEqual(secondary_status["counts"]["messages"], 0)
+        self.assertFalse(secondary_status["cookie"]["configured"])
+
+        response = await self.client.put(
+            "/api/cookie",
+            headers=account_headers,
+            json={"content": f"Cookie: {secondary_cookie}", "region": "china"},
+        )
+        self.assertEqual(response.status, 200)
+        secondary_dir = self.data_dir / "accounts" / secondary_id
+        self.assertEqual(
+            load_cookie_context(str(secondary_dir / "cookies.txt"), "china")[0],
+            secondary_cookie,
+        )
+        self.assertEqual(self.config.cookie_file.read_text(encoding="utf-8"), primary_cookie)
+
+        secondary_db = connect_db(str(secondary_dir / "hidemyemail.db"))
+        try:
+            upsert_address(secondary_db, "secondary@icloud.com", label="Secondary")
+        finally:
+            secondary_db.close()
+
+        response = await self.client.get("/api/addresses", headers=account_headers)
+        secondary_addresses = (await response.json())["data"]["items"]
+        self.assertEqual(
+            [row["email"] for row in secondary_addresses],
+            ["secondary@icloud.com"],
+        )
+
+        response = await self.client.get(
+            "/api/addresses",
+            headers={"X-IC-VeilMail-Account": "default"},
+        )
+        primary_addresses = (await response.json())["data"]["items"]
+        self.assertEqual(
+            [row["email"] for row in primary_addresses],
+            ["primary@icloud.com"],
+        )
+
+    async def test_updates_persists_switches_and_deletes_secondary_accounts(self):
+        response = await self.client.post(
+            "/api/accounts",
+            json={"label": "临时账户", "region": "global"},
+        )
+        created = (await response.json())["data"]["account"]
+        account_id = created["id"]
+        account_dir = self.data_dir / "accounts" / account_id
+        self.assertTrue(account_dir.is_dir())
+
+        response = await self.client.patch(
+            f"/api/accounts/{account_id}",
+            json={"label": "工作账户", "region": "china"},
+        )
+        updated = (await response.json())["data"]["account"]
+        self.assertEqual(updated["label"], "工作账户")
+        self.assertEqual(updated["region"], "china")
+
+        response = await self.client.put(
+            "/api/accounts/active",
+            json={"id": "default"},
+        )
+        self.assertEqual(response.status, 200)
+        self.assertEqual((await response.json())["data"]["activeId"], "default")
+
+        registry = json.loads(
+            (self.data_dir / "icloud_accounts.json").read_text(encoding="utf-8")
+        )
+        persisted = next(item for item in registry["accounts"] if item["id"] == account_id)
+        self.assertEqual(persisted["label"], "工作账户")
+        self.assertEqual(persisted["region"], "china")
+        self.assertEqual(registry["activeAccountId"], "default")
+
+        response = await self.client.delete(f"/api/accounts/{account_id}")
+        self.assertEqual(response.status, 200)
+        self.assertFalse(account_dir.exists())
+
+        response = await self.client.delete("/api/accounts/default")
+        payload = await response.json()
+        self.assertEqual(response.status, 409)
+        self.assertEqual(payload["error"]["code"], "protected_account")
+
+    async def test_rejects_unknown_account_header_and_more_than_five_accounts(self):
+        response = await self.client.get(
+            "/api/status",
+            headers={"X-IC-VeilMail-Account": "missing"},
+        )
+        payload = await response.json()
+        self.assertEqual(response.status, 404)
+        self.assertEqual(payload["error"]["code"], "account_not_found")
+
+        for index in range(2, 6):
+            response = await self.client.post(
+                "/api/accounts",
+                json={"label": f"账户 {index}", "region": "global"},
+            )
+            self.assertEqual(response.status, 201)
+
+        response = await self.client.post(
+            "/api/accounts",
+            json={"label": "账户 6", "region": "global"},
+        )
+        payload = await response.json()
+        self.assertEqual(response.status, 409)
+        self.assertEqual(payload["error"]["code"], "account_limit_reached")
+
+    async def test_registry_write_failures_do_not_commit_in_memory_state(self):
+        store = self.client.server.app[ICLOUD_ACCOUNT_STORE_KEY]
+
+        with patch(
+            "hidemyemail_generator.web.write_private_json",
+            side_effect=OSError("disk unavailable"),
+        ):
+            with self.assertRaises(OSError):
+                store.create("失败账户", "global")
+
+        self.assertEqual(store.snapshot()["activeId"], "default")
+        self.assertEqual(len(store.snapshot()["accounts"]), 1)
+        accounts_dir = self.data_dir / "accounts"
+        self.assertFalse(
+            accounts_dir.exists() and any(accounts_dir.iterdir()),
+            "failed create must not leave account data behind",
+        )
+
+        created = store.create("工作账户", "global")
+        original_label = created.label
+        with patch(
+            "hidemyemail_generator.web.write_private_json",
+            side_effect=OSError("disk unavailable"),
+        ):
+            with self.assertRaises(OSError):
+                store.update(created.id, label="不应提交")
+            self.assertEqual(store.require(created.id).label, original_label)
+
+            with self.assertRaises(OSError):
+                store.activate("default")
+            self.assertEqual(store.snapshot()["activeId"], created.id)
+
+            with self.assertRaises(OSError):
+                store.delete(created.id)
+            self.assertEqual(store.snapshot()["activeId"], created.id)
+            self.assertTrue((accounts_dir / created.id).exists())
+
+    async def test_startup_reconciles_account_deletion_tombstones(self):
+        store = self.client.server.app[ICLOUD_ACCOUNT_STORE_KEY]
+        created = store.create("恢复账户", "global")
+        account_dir = self.data_dir / "accounts" / created.id
+        recovery_tombstone = account_dir.with_name(
+            f".deleted-{created.id}-deadbeef"
+        )
+        account_dir.rename(recovery_tombstone)
+
+        recovered = ICloudAccountStore(self.config)
+
+        self.assertEqual(recovered.require(created.id).label, "恢复账户")
+        self.assertTrue(account_dir.is_dir())
+        self.assertFalse(recovery_tombstone.exists())
+
+        recovered.delete(created.id)
+        cleanup_tombstone = account_dir.with_name(
+            f".deleted-{created.id}-cafebabe"
+        )
+        cleanup_tombstone.mkdir(parents=True)
+        (cleanup_tombstone / "pending.txt").write_text("pending", encoding="utf-8")
+
+        ICloudAccountStore(self.config)
+
+        self.assertFalse(cleanup_tombstone.exists())
+
+    async def test_rejects_linked_accounts_root(self):
+        external_dir = self.data_dir / "external-accounts"
+        external_dir.mkdir()
+        accounts_dir = self.data_dir / "accounts"
+        try:
+            accounts_dir.symlink_to(external_dir, target_is_directory=True)
+        except OSError:
+            with patch.object(
+                ICloudAccountStore,
+                "_is_linked_directory",
+                return_value=True,
+            ):
+                with self.assertRaises(RuntimeError):
+                    ICloudAccountStore(self.config)
+            return
+
+        with self.assertRaises(RuntimeError):
+            ICloudAccountStore(self.config)
+        self.assertEqual(list(external_dir.iterdir()), [])
+
+    async def test_account_lifecycle_requests_are_serialized(self):
+        first = (
+            await (await self.client.post(
+                "/api/accounts",
+                json={"label": "账户一", "region": "global"},
+            )).json()
+        )["data"]["account"]["id"]
+        second = (
+            await (await self.client.post(
+                "/api/accounts",
+                json={"label": "账户二", "region": "global"},
+            )).json()
+        )["data"]["account"]["id"]
+        store = self.client.server.app[ICLOUD_ACCOUNT_STORE_KEY]
+        self.assertIsInstance(
+            self.client.server.app[ICLOUD_ACCOUNT_RUNTIME_LOCK_KEY], asyncio.Lock
+        )
+        real_activate = store.activate
+        first_entered = threading.Event()
+        second_entered = threading.Event()
+        release_first = threading.Event()
+
+        def controlled_activate(account_id):
+            if account_id == first:
+                first_entered.set()
+                if not release_first.wait(2):
+                    raise TimeoutError("test did not release first activation")
+            elif account_id == second:
+                second_entered.set()
+            return real_activate(account_id)
+
+        with patch.object(store, "activate", side_effect=controlled_activate):
+            first_task = asyncio.create_task(
+                self.client.put("/api/accounts/active", json={"id": first})
+            )
+            self.assertTrue(await asyncio.to_thread(first_entered.wait, 2))
+            second_task = asyncio.create_task(
+                self.client.put("/api/accounts/active", json={"id": second})
+            )
+            await asyncio.sleep(0.05)
+            self.assertFalse(second_entered.is_set())
+            release_first.set()
+            first_response, second_response = await asyncio.gather(first_task, second_task)
+
+        self.assertEqual(first_response.status, 200)
+        self.assertEqual(second_response.status, 200)
+        self.assertEqual(store.snapshot()["activeId"], second)
+        self.assertEqual(
+            self.client.server.app[INBOX_EVENT_BROKER_KEY].snapshot()["accountId"],
+            second,
+        )
+
+    async def test_push_manual_sync_uses_requested_account_paths(self):
+        push_service = MagicMock()
+        push_service.sync_mailboxes_once.return_value = MailboxSyncResult(
+            inbox=[], sent=[], junk=[]
+        )
+        with patch(
+            "hidemyemail_generator.web.InboxPushService",
+            return_value=push_service,
+        ):
+            client = TestClient(TestServer(create_app(self.config)))
+            await client.start_server()
+            try:
+                response = await client.post(
+                    "/api/accounts",
+                    json={"label": "工作账户", "region": "global"},
+                )
+                account_id = (await response.json())["data"]["account"]["id"]
+                account_dir = self.data_dir / "accounts" / account_id
+                inbox_config = InboxConfig(
+                    host="imap.work.example",
+                    port=993,
+                    username="work@example.com",
+                    password="work-password",
+                    folder="INBOX",
+                    sent_folder="Sent",
+                    junk_folder="Junk",
+                    trash_folder="Trash",
+                    use_ssl=True,
+                )
+                save_config(inbox_config, str(account_dir / "inbox_config.json"))
+                await client.put("/api/accounts/active", json={"id": "default"})
+                push_service.reset_mock()
+
+                response = await client.post(
+                    "/api/inbox/sync",
+                    headers={"X-IC-VeilMail-Account": account_id},
+                    json={"limit": 25},
+                )
+
+                self.assertEqual(response.status, 200)
+                push_service.sync_mailboxes_once.assert_called_once_with(
+                    inbox_config,
+                    25,
+                    reason="manual",
+                    db_file=str(account_dir / "hidemyemail.db"),
+                    event_scope=account_id,
+                )
+                push_service.sync_mailboxes_configured.assert_not_called()
+            finally:
+                await client.close()
+
+    async def test_active_delete_failure_restores_push_runtime(self):
+        push_service = MagicMock()
+        with patch(
+            "hidemyemail_generator.web.InboxPushService",
+            return_value=push_service,
+        ):
+            client = TestClient(TestServer(create_app(self.config)))
+            await client.start_server()
+            try:
+                response = await client.post(
+                    "/api/accounts",
+                    json={"label": "工作账户", "region": "global"},
+                )
+                account_id = (await response.json())["data"]["account"]["id"]
+                account_dir = self.data_dir / "accounts" / account_id
+                push_service.reset_mock()
+
+                with patch.object(
+                    Path,
+                    "rename",
+                    side_effect=PermissionError("directory is busy"),
+                ):
+                    response = await client.delete(f"/api/accounts/{account_id}")
+
+                self.assertEqual(response.status, 500)
+                self.assertEqual(
+                    client.server.app[ICLOUD_ACCOUNT_STORE_KEY].snapshot()["activeId"],
+                    account_id,
+                )
+                self.assertTrue(account_dir.exists())
+                self.assertEqual(push_service.reconfigure.call_count, 2)
+                self.assertEqual(
+                    push_service.reconfigure.call_args_list[-1].kwargs["event_scope"],
+                    account_id,
+                )
+            finally:
+                await client.close()
+
+    async def test_event_broker_filters_events_by_account(self):
+        broker = InboxEventBroker(enabled=True, active_account_id="default")
+        default_queue = broker.subscribe("default")
+        secondary_queue = broker.subscribe("0123456789abcdef")
+
+        broker.publish(
+            {
+                "type": "inbox_updated",
+                "accountId": "default",
+                "inserted": 1,
+            }
+        )
+
+        self.assertEqual(default_queue.get_nowait()["accountId"], "default")
+        self.assertTrue(secondary_queue.empty())
+
+        broker.publish(
+            {
+                "type": "inbox_updated",
+                "accountId": "0123456789abcdef",
+                "inserted": 2,
+            }
+        )
+        self.assertEqual(
+            secondary_queue.get_nowait()["accountId"], "0123456789abcdef"
+        )
+        self.assertTrue(default_queue.empty())
+
+        broker.reset("0123456789abcdef")
+        inactive = default_queue.get_nowait()
+        self.assertEqual(inactive["status"], "inactive")
+        self.assertEqual(inactive["accountId"], "default")
+
+        broker.publish(
+            {
+                "type": "inbox_status",
+                "status": "connected",
+                "accountId": "default",
+            }
+        )
+        self.assertTrue(default_queue.empty())
 
     async def test_event_stream_sends_status_and_inbox_updates(self):
         response = await self.client.get("/api/events")
@@ -404,12 +980,27 @@ class WebApplicationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(update_event["type"], "inbox_updated")
         self.assertEqual(update_event["reason"], "idle")
         self.assertEqual(update_event["inserted"], 2)
+        self.assertEqual(update_event["accountId"], "default")
         response.close()
+
+    async def test_event_stream_rejects_unknown_account(self):
+        response = await self.client.get("/api/events?account=missing")
+
+        self.assertEqual(response.status, 404)
+        payload = await response.json()
+        self.assertEqual(payload["error"]["code"], "account_not_found")
 
     async def test_event_stream_unsubscribes_when_prepare_fails(self):
         broker = InboxEventBroker(enabled=True)
+        store = MagicMock()
+        store.resolve_id.return_value = "default"
         request = MagicMock()
-        request.app = {INBOX_EVENT_BROKER_KEY: broker}
+        request.headers = {}
+        request.query = {}
+        request.app = {
+            ICLOUD_ACCOUNT_STORE_KEY: store,
+            INBOX_EVENT_BROKER_KEY: broker,
+        }
 
         with patch.object(
             web.StreamResponse,
@@ -444,7 +1035,24 @@ class WebApplicationTests(unittest.IsolatedAsyncioTestCase):
                     },
                 )
                 self.assertEqual(response.status, 200)
-                push_service.request_reconnect.assert_called_once()
+                push_service.reconfigure.assert_called_once_with(
+                    self.config.inbox_config_file,
+                    self.config.db_file,
+                    event_scope="default",
+                )
+
+                response = await client.post(
+                    "/api/accounts",
+                    json={"label": "工作账户", "region": "global"},
+                )
+                account = (await response.json())["data"]["account"]
+                account_dir = self.data_dir / "accounts" / account["id"]
+                self.assertEqual(push_service.reconfigure.call_count, 2)
+                push_service.reconfigure.assert_called_with(
+                    account_dir / "inbox_config.json",
+                    account_dir / "hidemyemail.db",
+                    event_scope=account["id"],
+                )
             finally:
                 await client.close()
 
@@ -2911,6 +3519,51 @@ class WebApplicationTests(unittest.IsolatedAsyncioTestCase):
             [row["recipient"] for row in routes],
             tagged_recipients,
         )
+
+    async def test_mail_route_explains_non_icloud_forwarding_address(self):
+        self.config.cookie_file.write_text(
+            "X-APPLE-WEBAUTH-USER=test; session=private",
+            encoding="utf-8",
+        )
+
+        async def reject_routes(_cookie, _region, _account_info, *, recipients):
+            return [
+                HiddenMailSenderResult(
+                    recipients[0],
+                    error=ICloudMailError(
+                        "forward to address is not owned by icloud",
+                        "icloud_hme_resolution_failed",
+                    ),
+                )
+            ]
+
+        with (
+            patch(
+                "hidemyemail_generator.web.fetch_account_info",
+                new=AsyncMock(return_value={"validated": True}),
+            ),
+            patch(
+                "hidemyemail_generator.web.resolve_hidden_icloud_sender_results",
+                new=AsyncMock(side_effect=reject_routes),
+            ),
+        ):
+            response = await self.client.post(
+                "/api/generate/mail-routes",
+                json={
+                    "label": "route-pool",
+                    "count": 1,
+                    "recipient": "recipient@example.com",
+                    "region": "global",
+                },
+            )
+
+        payload = await response.json()
+        self.assertEqual(response.status, 409)
+        self.assertEqual(
+            payload["error"]["code"],
+            "icloud_forward_address_not_owned",
+        )
+        self.assertIn("启用 @icloud.com 邮箱", payload["error"]["message"])
 
     async def test_exports_csv_and_serves_only_known_files(self):
         response = await self.client.post("/api/export", json={})

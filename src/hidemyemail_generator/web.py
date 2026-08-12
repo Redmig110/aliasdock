@@ -7,11 +7,12 @@ import json
 import logging
 import re
 import secrets
+import shutil
 import socket
 import ssl
 import threading
 import webbrowser
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from email.utils import getaddresses
 from html.parser import HTMLParser
 from pathlib import Path
@@ -90,7 +91,11 @@ from hidemyemail_generator.outbox import (
     save_smtp_config,
     send_smtp_message,
 )
-from hidemyemail_generator.security import secure_private_file
+from hidemyemail_generator.security import (
+    secure_private_directory,
+    secure_private_file,
+    write_private_json,
+)
 
 
 LOGGER = logging.getLogger(__name__)
@@ -119,6 +124,13 @@ MAX_SMTP_TOTAL_ATTACHMENT_BYTES = 14 * 1024 * 1024
 MAX_SMTP_REQUEST_BYTES = 32 * 1024 * 1024
 MAX_REMOTE_IMAGE_URL_LENGTH = 8_192
 MAX_REMOTE_IMAGE_BYTES = 5 * 1024 * 1024
+MAX_ICLOUD_ACCOUNTS = 5
+ICLOUD_ACCOUNT_RETRY_DELAYS = (0.4, 1.2)
+ICLOUD_ACCOUNT_HEADER = "X-IC-VeilMail-Account"
+ICLOUD_ACCOUNTS_FILENAME = "icloud_accounts.json"
+ICLOUD_ACCOUNT_TOMBSTONE_RE = re.compile(
+    r"^\.deleted-([0-9a-f]{16})-([0-9a-f]{8})$"
+)
 REMOTE_IMAGE_CONTENT_TYPES = frozenset(
     {"image/avif", "image/gif", "image/jpeg", "image/png", "image/webp"}
 )
@@ -163,6 +175,337 @@ class ApiError(Exception):
         self.status = status
         self.message = message
         self.code = code
+
+
+@dataclass(frozen=True)
+class ICloudAccount:
+    id: str
+    label: str
+    region: str
+    apple_id: str = ""
+    display_name: str = ""
+    created_at: str = ""
+
+
+class ICloudAccountStore:
+    def __init__(self, base_config: WebConfig) -> None:
+        self.base_config = base_config
+        self.registry_file = base_config.data_dir / ICLOUD_ACCOUNTS_FILENAME
+        self.accounts_dir = base_config.data_dir / "accounts"
+        self._lock = threading.RLock()
+        self._accounts: dict[str, ICloudAccount] = {}
+        self._active_id = "default"
+        self._ensure_accounts_root()
+        self._load()
+        self._reconcile_deletion_tombstones()
+
+    @staticmethod
+    def _is_linked_directory(path: Path) -> bool:
+        is_junction = getattr(path, "is_junction", lambda: False)
+        return path.is_symlink() or is_junction()
+
+    def _ensure_accounts_root(self) -> None:
+        if self._is_linked_directory(self.accounts_dir):
+            raise RuntimeError("Refusing to use a linked accounts directory")
+        if self.accounts_dir.exists() and not self.accounts_dir.is_dir():
+            raise RuntimeError("The iCloud accounts path is not a directory")
+        self.accounts_dir.mkdir(parents=True, exist_ok=True)
+        resolved_root = self.accounts_dir.resolve()
+        expected_parent = self.base_config.data_dir.resolve()
+        if resolved_root.parent != expected_parent or resolved_root.name != "accounts":
+            raise RuntimeError("The iCloud accounts directory escaped the data directory")
+        secure_private_directory(self.accounts_dir)
+
+    def _reconcile_deletion_tombstones(self) -> None:
+        self._ensure_accounts_root()
+        for tombstone in self.accounts_dir.iterdir():
+            match = ICLOUD_ACCOUNT_TOMBSTONE_RE.fullmatch(tombstone.name)
+            if match is None:
+                continue
+            if self._is_linked_directory(tombstone) or not tombstone.is_dir():
+                LOGGER.warning("Ignoring unsafe iCloud account tombstone at %s", tombstone)
+                continue
+            account_id = match.group(1)
+            account_dir = self.accounts_dir / account_id
+            if account_id in self._accounts:
+                if account_dir.exists() or self._is_linked_directory(account_dir):
+                    LOGGER.warning(
+                        "Could not restore iCloud account tombstone because %s exists",
+                        account_dir,
+                    )
+                    continue
+                tombstone.rename(account_dir)
+                secure_private_directory(account_dir)
+                continue
+            try:
+                shutil.rmtree(tombstone, ignore_errors=False)
+            except OSError:
+                LOGGER.warning(
+                    "Could not clean up iCloud account tombstone at %s",
+                    tombstone,
+                    exc_info=True,
+                )
+
+    @staticmethod
+    def _new_default(region: str) -> ICloudAccount:
+        return ICloudAccount(
+            id="default",
+            label="主账户",
+            region=region,
+            created_at=datetime.datetime.now(datetime.timezone.utc).isoformat(),
+        )
+
+    @staticmethod
+    def _parse_account(raw: Any) -> ICloudAccount:
+        if not isinstance(raw, dict):
+            raise ValueError("iCloud account entry must be an object")
+        account_id = str(raw.get("id") or "").strip()
+        if account_id != "default" and not re.fullmatch(r"[0-9a-f]{16}", account_id):
+            raise ValueError("iCloud account id is invalid")
+        label = str(raw.get("label") or "").strip()
+        if not label or len(label) > 80:
+            raise ValueError("iCloud account label is invalid")
+        return ICloudAccount(
+            id=account_id,
+            label=label,
+            region=_validate_region(raw.get("region", "global")),
+            apple_id=str(raw.get("appleId") or "").strip()[:320],
+            display_name=str(raw.get("displayName") or "").strip()[:160],
+            created_at=str(raw.get("createdAt") or "").strip(),
+        )
+
+    def _load(self) -> None:
+        if not self.registry_file.exists():
+            default = self._new_default(self.base_config.region)
+            self._accounts = {default.id: default}
+            return
+        payload = json.loads(self.registry_file.read_text(encoding="utf-8"))
+        if not isinstance(payload, dict) or payload.get("version") != 1:
+            raise ValueError("iCloud account registry version is invalid")
+        raw_accounts = payload.get("accounts")
+        if not isinstance(raw_accounts, list) or not 1 <= len(raw_accounts) <= MAX_ICLOUD_ACCOUNTS:
+            raise ValueError("iCloud account registry size is invalid")
+        accounts = [self._parse_account(raw) for raw in raw_accounts]
+        if len({account.id for account in accounts}) != len(accounts):
+            raise ValueError("iCloud account registry contains duplicate ids")
+        if not any(account.id == "default" for account in accounts):
+            raise ValueError("iCloud account registry is missing the primary account")
+        active_id = str(payload.get("activeAccountId") or "").strip()
+        if active_id not in {account.id for account in accounts}:
+            raise ValueError("Active iCloud account does not exist")
+        self._accounts = {account.id: account for account in accounts}
+        self._active_id = active_id
+
+    @staticmethod
+    def _serialize_state(
+        accounts: dict[str, ICloudAccount],
+        active_id: str,
+    ) -> dict[str, Any]:
+        return {
+            "version": 1,
+            "activeAccountId": active_id,
+            "accounts": [
+                {
+                    "id": account.id,
+                    "label": account.label,
+                    "region": account.region,
+                    "appleId": account.apple_id,
+                    "displayName": account.display_name,
+                    "createdAt": account.created_at,
+                }
+                for account in accounts.values()
+            ],
+        }
+
+    def _persist_state_locked(
+        self,
+        accounts: dict[str, ICloudAccount],
+        active_id: str,
+    ) -> None:
+        write_private_json(
+            self.registry_file,
+            self._serialize_state(accounts, active_id),
+        )
+
+    def require(self, account_id: str) -> ICloudAccount:
+        with self._lock:
+            account = self._accounts.get(account_id)
+            if account is None:
+                raise ApiError(404, "iCloud account was not found", "account_not_found")
+            return account
+
+    def resolve_id(self, requested_id: str | None = None) -> str:
+        with self._lock:
+            account_id = str(requested_id or self._active_id).strip()
+            if account_id not in self._accounts:
+                raise ApiError(404, "iCloud account was not found", "account_not_found")
+            return account_id
+
+    def active_id(self) -> str:
+        with self._lock:
+            return self._active_id
+
+    def is_active(self, account_id: str) -> bool:
+        with self._lock:
+            return account_id == self._active_id
+
+    def _config_for_account(self, account: ICloudAccount) -> WebConfig:
+        if account.id == "default":
+            return replace(self.base_config, region=account.region)
+        self._ensure_accounts_root()
+        account_dir = self.accounts_dir / account.id
+        if self._is_linked_directory(account_dir):
+            raise RuntimeError("Refusing to use a linked account directory")
+        return WebConfig.from_data_dir(account_dir, account.region)
+
+    def config_for(self, account_id: str) -> WebConfig:
+        return self._config_for_account(self.require(account_id))
+
+    def active_config(self) -> WebConfig:
+        return self.config_for(self.resolve_id())
+
+    def _summary(self, account: ICloudAccount) -> dict[str, Any]:
+        config = self._config_for_account(account)
+        return {
+            "id": account.id,
+            "label": account.label,
+            "region": account.region,
+            "appleId": mask_account(account.apple_id) if account.apple_id else "",
+            "displayName": account.display_name,
+            "configured": _cookie_status(config, account.region)["configured"],
+            "protected": account.id == "default",
+        }
+
+    def snapshot(self, selected_id: str | None = None) -> dict[str, Any]:
+        with self._lock:
+            active_id = self.resolve_id(selected_id)
+            accounts = list(self._accounts.values())
+        return {
+            "activeId": active_id,
+            "maxAccounts": MAX_ICLOUD_ACCOUNTS,
+            "accounts": [self._summary(account) for account in accounts],
+        }
+
+    def create(self, label: str, region: str) -> ICloudAccount:
+        with self._lock:
+            if len(self._accounts) >= MAX_ICLOUD_ACCOUNTS:
+                raise ApiError(
+                    409,
+                    f"At most {MAX_ICLOUD_ACCOUNTS} iCloud accounts are supported",
+                    "account_limit_reached",
+                )
+            account_id = secrets.token_hex(8)
+            while account_id in self._accounts:
+                account_id = secrets.token_hex(8)
+            account = ICloudAccount(
+                id=account_id,
+                label=label,
+                region=_validate_region(region),
+                created_at=datetime.datetime.now(datetime.timezone.utc).isoformat(),
+            )
+            config = self._config_for_account(account)
+            candidate_accounts = dict(self._accounts)
+            candidate_accounts[account.id] = account
+            try:
+                secure_private_directory(config.data_dir)
+                conn = connect_db(str(config.db_file))
+                conn.close()
+                self._persist_state_locked(candidate_accounts, account.id)
+            except Exception:
+                if config.data_dir.exists():
+                    try:
+                        shutil.rmtree(config.data_dir, ignore_errors=False)
+                    except OSError:
+                        LOGGER.exception(
+                            "Could not clean up failed iCloud account creation"
+                        )
+                raise
+            self._accounts = candidate_accounts
+            self._active_id = account.id
+            return account
+
+    def update(
+        self,
+        account_id: str,
+        *,
+        label: str | None = None,
+        region: str | None = None,
+        apple_id: str | None = None,
+        display_name: str | None = None,
+    ) -> ICloudAccount:
+        with self._lock:
+            current = self.require(account_id)
+            updated = replace(
+                current,
+                label=current.label if label is None else label,
+                region=current.region if region is None else _validate_region(region),
+                apple_id=current.apple_id if apple_id is None else apple_id.strip()[:320],
+                display_name=(
+                    current.display_name
+                    if display_name is None
+                    else display_name.strip()[:160]
+                ),
+            )
+            candidate_accounts = dict(self._accounts)
+            candidate_accounts[account_id] = updated
+            self._persist_state_locked(candidate_accounts, self._active_id)
+            self._accounts = candidate_accounts
+            return updated
+
+    def activate(self, account_id: str) -> ICloudAccount:
+        with self._lock:
+            account = self.require(account_id)
+            if account.id == self._active_id:
+                return account
+            self._persist_state_locked(self._accounts, account.id)
+            self._active_id = account.id
+            return account
+
+    def delete(self, account_id: str) -> tuple[ICloudAccount, bool]:
+        with self._lock:
+            account = self.require(account_id)
+            if account.id == "default":
+                raise ApiError(
+                    409,
+                    "The primary account preserves legacy data and cannot be deleted",
+                    "protected_account",
+                )
+            was_active = self._active_id == account.id
+            next_active_id = "default" if was_active else self._active_id
+            candidate_accounts = dict(self._accounts)
+            del candidate_accounts[account.id]
+            self._ensure_accounts_root()
+            account_dir = self.accounts_dir / account.id
+            if account_dir.parent != self.accounts_dir:
+                raise RuntimeError("Refusing to delete an unexpected account directory")
+            if self._is_linked_directory(account_dir):
+                raise RuntimeError("Refusing to delete a linked account directory")
+
+            tombstone = None
+            if account_dir.exists():
+                tombstone = self.accounts_dir / (
+                    f".deleted-{account.id}-{secrets.token_hex(4)}"
+                )
+                account_dir.rename(tombstone)
+            try:
+                self._persist_state_locked(candidate_accounts, next_active_id)
+            except Exception:
+                if tombstone is not None and tombstone.exists():
+                    tombstone.rename(account_dir)
+                raise
+            self._accounts = candidate_accounts
+            self._active_id = next_active_id
+
+        if tombstone is not None:
+            try:
+                shutil.rmtree(tombstone, ignore_errors=False)
+            except OSError:
+                LOGGER.warning(
+                    "Deleted iCloud account data remains pending cleanup at %s",
+                    tombstone,
+                    exc_info=True,
+                )
+        return account, was_active
 
 
 class _PinnedHostResolver(aiohttp.abc.AbstractResolver):
@@ -210,22 +553,52 @@ class _PinnedHostResolver(aiohttp.abc.AbstractResolver):
 
 
 CONFIG_KEY = web.AppKey("config", WebConfig)
+ICLOUD_ACCOUNT_STORE_KEY = web.AppKey("icloud_account_store", ICloudAccountStore)
 ALLOWED_HOSTS_KEY = web.AppKey("allowed_hosts", frozenset[str])
 
 
+def _request_account_id(request: web.Request) -> str:
+    requested_id = request.headers.get(ICLOUD_ACCOUNT_HEADER) or request.query.get(
+        "account"
+    )
+    return request.app[ICLOUD_ACCOUNT_STORE_KEY].resolve_id(requested_id)
+
+
+def _request_config(request: web.Request) -> WebConfig:
+    return request.app[ICLOUD_ACCOUNT_STORE_KEY].config_for(
+        _request_account_id(request)
+    )
+
+
 class InboxEventBroker:
-    def __init__(self, *, enabled: bool) -> None:
-        self._subscribers: set[asyncio.Queue[dict[str, object]]] = set()
+    def __init__(
+        self,
+        *,
+        enabled: bool,
+        active_account_id: str = "default",
+    ) -> None:
+        self._enabled = enabled
+        self._active_account_id = active_account_id
+        self._subscribers: dict[asyncio.Queue[dict[str, object]], str] = {}
         self._status: dict[str, object] = {
             "type": "inbox_status",
             "status": "starting" if enabled else "disabled",
             "connected": False,
             "at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+            "accountId": active_account_id,
         }
 
     def publish(self, event: dict[str, object]) -> None:
-        if event.get("type") == "inbox_status":
-            self._status.update(event)
+        payload = dict(event)
+        account_id = str(payload.get("accountId") or self._active_account_id)
+        payload["accountId"] = account_id
+        if (
+            payload.get("type") == "inbox_status"
+            and account_id != self._active_account_id
+        ):
+            return
+        if account_id == self._active_account_id and payload.get("type") == "inbox_status":
+            self._status.update(payload)
             if event.get("status") in {
                 "starting",
                 "connecting",
@@ -234,31 +607,73 @@ class InboxEventBroker:
             }:
                 self._status.pop("lastError", None)
                 self._status.pop("retryIn", None)
-        elif event.get("type") == "inbox_updated":
+        elif (
+            account_id == self._active_account_id
+            and payload.get("type") == "inbox_updated"
+        ):
             self._status["lastSyncAt"] = event.get("at")
 
-        for queue in tuple(self._subscribers):
+        for queue, subscriber_account_id in tuple(self._subscribers.items()):
+            if subscriber_account_id != account_id:
+                continue
             if queue.full():
                 try:
                     queue.get_nowait()
                 except asyncio.QueueEmpty:
                     pass
-            queue.put_nowait(dict(event))
+            queue.put_nowait(dict(payload))
 
-    def snapshot(self) -> dict[str, object]:
+    def reset(self, account_id: str) -> None:
+        previous_account_id = self._active_account_id
+        if previous_account_id != account_id:
+            self.publish(
+                {
+                    "type": "inbox_status",
+                    "status": "inactive",
+                    "connected": False,
+                    "at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+                    "accountId": previous_account_id,
+                }
+            )
+        self._active_account_id = account_id
+        self._status = {
+            "type": "inbox_status",
+            "status": "starting" if self._enabled else "disabled",
+            "connected": False,
+            "at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+            "accountId": account_id,
+        }
+        self.publish(dict(self._status))
+
+    def snapshot(self, account_id: str | None = None) -> dict[str, object]:
+        requested_id = account_id or self._active_account_id
+        if requested_id != self._active_account_id:
+            return {
+                "type": "inbox_status",
+                "status": "inactive",
+                "connected": False,
+                "accountId": requested_id,
+            }
         return dict(self._status)
 
-    def subscribe(self) -> asyncio.Queue[dict[str, object]]:
+    def subscribe(
+        self,
+        account_id: str | None = None,
+    ) -> asyncio.Queue[dict[str, object]]:
         queue: asyncio.Queue[dict[str, object]] = asyncio.Queue(maxsize=16)
-        self._subscribers.add(queue)
+        self._subscribers[queue] = account_id or self._active_account_id
         return queue
 
     def unsubscribe(self, queue: asyncio.Queue[dict[str, object]]) -> None:
-        self._subscribers.discard(queue)
+        self._subscribers.pop(queue, None)
 
 
 INBOX_EVENT_BROKER_KEY = web.AppKey("inbox_event_broker", InboxEventBroker)
 INBOX_PUSH_SERVICE_KEY = web.AppKey("inbox_push_service", InboxPushService | None)
+ICLOUD_ACCOUNT_RUNTIME_LOCK_KEY = web.AppKey(
+    "icloud_account_runtime_lock",
+    asyncio.Lock,
+)
 REMOTE_IMAGE_FETCH_SEMAPHORE_KEY = web.AppKey(
     "remote_image_fetch_semaphore",
     asyncio.Semaphore,
@@ -549,9 +964,12 @@ async def handle_health(request: web.Request) -> web.Response:
 
 
 async def handle_status(request: web.Request) -> web.Response:
-    config = request.app[CONFIG_KEY]
+    account_id = _request_account_id(request)
+    config = _request_config(request)
     snapshot = await asyncio.to_thread(_status_snapshot, config)
-    snapshot["inboxPush"] = request.app[INBOX_EVENT_BROKER_KEY].snapshot()
+    store = request.app[ICLOUD_ACCOUNT_STORE_KEY]
+    snapshot["accounts"] = await asyncio.to_thread(store.snapshot, account_id)
+    snapshot["inboxPush"] = request.app[INBOX_EVENT_BROKER_KEY].snapshot(account_id)
     return _json_ok(snapshot)
 
 
@@ -562,8 +980,9 @@ def _sse_frame(event: dict[str, object]) -> bytes:
 
 
 async def handle_events(request: web.Request) -> web.StreamResponse:
+    account_id = _request_account_id(request)
     broker = request.app[INBOX_EVENT_BROKER_KEY]
-    queue = broker.subscribe()
+    queue = broker.subscribe(account_id)
     try:
         response = web.StreamResponse(
             status=200,
@@ -577,7 +996,7 @@ async def handle_events(request: web.Request) -> web.StreamResponse:
         _set_security_headers(response)
         await response.prepare(request)
         await response.write(b"retry: 3000\n\n")
-        await response.write(_sse_frame(broker.snapshot()))
+        await response.write(_sse_frame(broker.snapshot(account_id)))
         while True:
             try:
                 event = await asyncio.wait_for(queue.get(), timeout=15.0)
@@ -612,7 +1031,7 @@ async def handle_addresses(request: web.Request) -> web.Response:
         default=200,
     )
     items = await asyncio.to_thread(
-        _read_addresses, request.app[CONFIG_KEY], state, limit
+        _read_addresses, _request_config(request), state, limit
     )
     return _json_ok({"items": items, "total": len(items)})
 
@@ -633,7 +1052,7 @@ async def handle_address_state(request: web.Request) -> web.Response:
     state = _required_text(payload, "state", label="State", max_length=16)
     if state not in ADDRESS_STATES:
         raise ApiError(400, "Unsupported address state", "invalid_state")
-    await asyncio.to_thread(_mark_address, request.app[CONFIG_KEY], email, state)
+    await asyncio.to_thread(_mark_address, _request_config(request), email, state)
     return _json_ok({"email": email, "state": state})
 
 
@@ -669,7 +1088,7 @@ async def handle_address_label(request: web.Request) -> web.Response:
     label = _optional_text(payload, "label", label="Label", max_length=160)
     row = await asyncio.to_thread(
         _update_local_address_label,
-        request.app[CONFIG_KEY],
+        _request_config(request),
         email,
         label,
     )
@@ -680,7 +1099,7 @@ async def handle_address_label(request: web.Request) -> web.Response:
 
 async def handle_icloud_address_label(request: web.Request) -> web.Response:
     payload = await _read_json(request)
-    config = request.app[CONFIG_KEY]
+    config = _request_config(request)
     email = _required_text(payload, "email", label="Email", max_length=320)
     if "@" not in email:
         raise ApiError(400, "Email is invalid", "invalid_email")
@@ -770,7 +1189,7 @@ def _delete_local_address(config: WebConfig, email: str) -> bool:
 
 async def handle_address_delete(request: web.Request) -> web.Response:
     payload = await _read_json(request)
-    config = request.app[CONFIG_KEY]
+    config = _request_config(request)
     email = _required_text(payload, "email", label="Email", max_length=320)
     if "@" not in email:
         raise ApiError(400, "Email is invalid", "invalid_email")
@@ -930,7 +1349,7 @@ async def handle_messages(request: web.Request) -> web.Response:
         maximum=MAX_LIST_LIMIT,
         default=100,
     )
-    config = request.app[CONFIG_KEY]
+    config = _request_config(request)
     folder, account_keys = _configured_mailbox_scope(config, box)
     if box == "sent" and account_keys == ():
         raise ApiError(
@@ -1242,7 +1661,7 @@ async def handle_message_detail(request: web.Request) -> web.Response:
     )
     item = await asyncio.to_thread(
         _read_message_detail,
-        request.app[CONFIG_KEY],
+        _request_config(request),
         message_id,
     )
     if item is None:
@@ -1264,7 +1683,7 @@ async def handle_message_image(request: web.Request) -> web.Response:
         raise ApiError(400, "A valid HTTPS image URL is required", "invalid_image_url")
     item = await asyncio.to_thread(
         _read_message_detail,
-        request.app[CONFIG_KEY],
+        _request_config(request),
         message_id,
     )
     if item is None:
@@ -1335,7 +1754,7 @@ def _persist_generated(config: WebConfig, emails: list[str], label: str) -> None
 
 async def handle_generate(request: web.Request) -> web.Response:
     payload = await _read_json(request)
-    config = request.app[CONFIG_KEY]
+    config = _request_config(request)
     label = _required_text(payload, "label", label="Label", max_length=160)
     count = _bounded_int(
         payload.get("count"),
@@ -1439,7 +1858,7 @@ def _persist_generated_mail_routes(
 
 async def handle_generate_mail_routes(request: web.Request) -> web.Response:
     payload = await _read_json(request)
-    config = request.app[CONFIG_KEY]
+    config = _request_config(request)
     label = _required_text(payload, "label", label="Label", max_length=160)
     count = _bounded_int(
         payload.get("count"),
@@ -1553,7 +1972,7 @@ def _persist_icloud_addresses(
 
 async def handle_icloud_sync(request: web.Request) -> web.Response:
     payload = await _read_json(request)
-    config = request.app[CONFIG_KEY]
+    config = _request_config(request)
     region = _region_from(payload, config)
     if not config.cookie_file.exists():
         raise ApiError(409, "Configure the iCloud cookie first", "cookie_missing")
@@ -1578,7 +1997,7 @@ async def handle_icloud_sync(request: web.Request) -> web.Response:
         and row.get("hme")
     ]
     if mail_rows:
-        account_info = await fetch_account_info(str(config.cookie_file), region)
+        account_info = await _fetch_icloud_account_info(config, region)
         if isinstance(account_info, dict) and not account_info.get("error"):
             expected_routes = {
                 (
@@ -1619,18 +2038,205 @@ async def handle_icloud_sync(request: web.Request) -> web.Response:
     )
 
 
+def _account_payload(
+    store: ICloudAccountStore,
+    account_id: str,
+    *,
+    selected_id: str | None = None,
+) -> dict[str, Any]:
+    snapshot = store.snapshot(selected_id)
+    snapshot["account"] = next(
+        account for account in snapshot["accounts"] if account["id"] == account_id
+    )
+    return snapshot
+
+
+def _reconfigure_account_runtime(
+    app: web.Application,
+    config: WebConfig,
+    account_id: str,
+) -> None:
+    push_service = app[INBOX_PUSH_SERVICE_KEY]
+    if push_service is not None:
+        push_service.reconfigure(
+            config.inbox_config_file,
+            config.db_file,
+            event_scope=account_id,
+        )
+    app[INBOX_EVENT_BROKER_KEY].reset(account_id)
+
+
+async def _fetch_icloud_account_info(
+    config: WebConfig,
+    region: str,
+) -> dict[str, Any]:
+    for attempt in range(len(ICLOUD_ACCOUNT_RETRY_DELAYS) + 1):
+        try:
+            return await fetch_account_info(str(config.cookie_file), region)
+        except (aiohttp.ClientError, asyncio.TimeoutError) as exc:
+            if attempt == len(ICLOUD_ACCOUNT_RETRY_DELAYS):
+                raise ApiError(
+                    502,
+                    "无法连接 iCloud，请检查网络后重试",
+                    "icloud_account_unavailable",
+                ) from exc
+            await asyncio.sleep(ICLOUD_ACCOUNT_RETRY_DELAYS[attempt])
+        except OSError as exc:
+            raise ApiError(
+                409,
+                "无法读取已保存的 iCloud Cookie",
+                "cookie_unreadable",
+            ) from exc
+    raise AssertionError("iCloud account retry loop did not return")
+
+
+async def handle_accounts_get(request: web.Request) -> web.Response:
+    store = request.app[ICLOUD_ACCOUNT_STORE_KEY]
+    return _json_ok(await asyncio.to_thread(store.snapshot, _request_account_id(request)))
+
+
+async def handle_accounts_create(request: web.Request) -> web.Response:
+    payload = await _read_json(request)
+    label = _required_text(payload, "label", label="Account label", max_length=80)
+    try:
+        region = _validate_region(payload.get("region", "global"))
+    except ValueError as exc:
+        raise ApiError(400, str(exc), "invalid_region") from exc
+    store = request.app[ICLOUD_ACCOUNT_STORE_KEY]
+    async with request.app[ICLOUD_ACCOUNT_RUNTIME_LOCK_KEY]:
+        previous_id = store.active_id()
+        previous_config = store.config_for(previous_id)
+        account = await asyncio.to_thread(store.create, label, region)
+        try:
+            _reconfigure_account_runtime(
+                request.app,
+                store.config_for(account.id),
+                account.id,
+            )
+        except Exception:
+            try:
+                await asyncio.to_thread(store.activate, previous_id)
+                await asyncio.to_thread(store.delete, account.id)
+                _reconfigure_account_runtime(
+                    request.app,
+                    previous_config,
+                    previous_id,
+                )
+            except Exception:
+                LOGGER.exception("Could not roll back failed iCloud account creation")
+            raise
+    return _json_ok(
+        _account_payload(store, account.id, selected_id=account.id),
+        status=201,
+    )
+
+
+async def handle_account_update(request: web.Request) -> web.Response:
+    payload = await _read_json(request)
+    account_id = request.match_info["account_id"]
+    label = None
+    region = None
+    if "label" in payload:
+        label = _required_text(payload, "label", label="Account label", max_length=80)
+    if "region" in payload:
+        try:
+            region = _validate_region(payload["region"])
+        except ValueError as exc:
+            raise ApiError(400, str(exc), "invalid_region") from exc
+    if label is None and region is None:
+        raise ApiError(400, "No account changes were provided", "missing_field")
+    store = request.app[ICLOUD_ACCOUNT_STORE_KEY]
+    account = await asyncio.to_thread(
+        store.update,
+        account_id,
+        label=label,
+        region=region,
+    )
+    return _json_ok(
+        _account_payload(
+            store,
+            account.id,
+            selected_id=_request_account_id(request),
+        )
+    )
+
+
+async def handle_account_activate(request: web.Request) -> web.Response:
+    payload = await _read_json(request)
+    account_id = _required_text(payload, "id", label="Account id", max_length=64)
+    store = request.app[ICLOUD_ACCOUNT_STORE_KEY]
+    async with request.app[ICLOUD_ACCOUNT_RUNTIME_LOCK_KEY]:
+        previous_id = store.active_id()
+        previous_config = store.config_for(previous_id)
+        account = await asyncio.to_thread(store.activate, account_id)
+        try:
+            _reconfigure_account_runtime(
+                request.app,
+                store.config_for(account.id),
+                account.id,
+            )
+        except Exception:
+            try:
+                await asyncio.to_thread(store.activate, previous_id)
+                _reconfigure_account_runtime(
+                    request.app,
+                    previous_config,
+                    previous_id,
+                )
+            except Exception:
+                LOGGER.exception("Could not roll back failed iCloud account switch")
+            raise
+    return _json_ok(_account_payload(store, account.id, selected_id=account.id))
+
+
+async def handle_account_delete(request: web.Request) -> web.Response:
+    account_id = request.match_info["account_id"]
+    store = request.app[ICLOUD_ACCOUNT_STORE_KEY]
+    async with request.app[ICLOUD_ACCOUNT_RUNTIME_LOCK_KEY]:
+        account = store.require(account_id)
+        was_active = store.is_active(account.id)
+        previous_config = store.config_for(account.id)
+        if was_active:
+            _reconfigure_account_runtime(
+                request.app,
+                store.config_for("default"),
+                "default",
+            )
+        try:
+            account, was_active = await asyncio.to_thread(store.delete, account_id)
+        except Exception:
+            if was_active:
+                _reconfigure_account_runtime(
+                    request.app,
+                    previous_config,
+                    account.id,
+                )
+            raise
+    snapshot = store.snapshot()
+    snapshot["deletedId"] = account.id
+    return _json_ok(snapshot)
+
+
 async def handle_account_check(request: web.Request) -> web.Response:
     payload = await _read_json(request)
-    config = request.app[CONFIG_KEY]
+    account_id = _request_account_id(request)
+    config = _request_config(request)
     region = _region_from(payload, config)
     if not config.cookie_file.exists():
         raise ApiError(409, "Configure the iCloud cookie first", "cookie_missing")
-    account = await fetch_account_info(str(config.cookie_file), region)
+    account = await _fetch_icloud_account_info(config, region)
     if "error" in account:
         raise ApiError(502, account["error"], "account_check_failed")
     ds_info = account.get("dsInfo", {})
     full_name = ds_info.get("fullName") or " ".join(
         part for part in [ds_info.get("firstName"), ds_info.get("lastName")] if part
+    )
+    await asyncio.to_thread(
+        request.app[ICLOUD_ACCOUNT_STORE_KEY].update,
+        account_id,
+        region=region,
+        apple_id=str(ds_info.get("appleId") or ""),
+        display_name=full_name,
     )
     return _json_ok(
         {
@@ -1646,7 +2252,8 @@ async def handle_account_check(request: web.Request) -> web.Response:
 
 async def handle_cookie_save(request: web.Request) -> web.Response:
     payload = await _read_json(request)
-    config = request.app[CONFIG_KEY]
+    account_id = _request_account_id(request)
+    config = _request_config(request)
     region = _region_from(payload, config)
     content = _required_text(
         payload, "content", label="Cookie content", max_length=2_000_000
@@ -1659,12 +2266,18 @@ async def handle_cookie_save(request: web.Request) -> web.Response:
     write_captured_cookie(
         str(config.cookie_file), cookie, region, "manual-web-entry", maildomain_host
     )
+    await asyncio.to_thread(
+        request.app[ICLOUD_ACCOUNT_STORE_KEY].update,
+        account_id,
+        region=region,
+    )
     return _json_ok(_cookie_status(config, region))
 
 
 async def handle_cookie_capture(request: web.Request) -> web.Response:
     payload = await _read_json(request)
-    config = request.app[CONFIG_KEY]
+    account_id = _request_account_id(request)
+    config = _request_config(request)
     region = _region_from(payload, config)
     captured = await _capture_cookie(
         str(config.cookie_file),
@@ -1678,16 +2291,22 @@ async def handle_cookie_capture(request: web.Request) -> web.Response:
             "Browser capture is unavailable. Install the capture extra or paste the cookie manually.",
             "capture_unavailable",
         )
+    await asyncio.to_thread(
+        request.app[ICLOUD_ACCOUNT_STORE_KEY].update,
+        account_id,
+        region=region,
+    )
     return _json_ok(_cookie_status(config, region))
 
 
 async def handle_inbox_config_get(request: web.Request) -> web.Response:
-    return _json_ok(_inbox_config_summary(request.app[CONFIG_KEY]))
+    return _json_ok(_inbox_config_summary(_request_config(request)))
 
 
 async def handle_inbox_config_put(request: web.Request) -> web.Response:
     payload = await _read_json(request)
-    config = request.app[CONFIG_KEY]
+    account_id = _request_account_id(request)
+    config = _request_config(request)
     host = _required_text(payload, "host", label="IMAP host", max_length=255)
     port = _bounded_int(
         payload.get("port"),
@@ -1790,11 +2409,13 @@ async def handle_inbox_config_put(request: web.Request) -> web.Response:
         sent_folder=sent_folder,
         junk_folder=junk_folder,
     )
-    await asyncio.to_thread(save_config, inbox_config, str(config.inbox_config_file))
-    await asyncio.to_thread(_ensure_db, config)
-    push_service = request.app[INBOX_PUSH_SERVICE_KEY]
-    if push_service is not None:
-        push_service.request_reconnect()
+    async with request.app[ICLOUD_ACCOUNT_RUNTIME_LOCK_KEY]:
+        store = request.app[ICLOUD_ACCOUNT_STORE_KEY]
+        store.require(account_id)
+        await asyncio.to_thread(save_config, inbox_config, str(config.inbox_config_file))
+        await asyncio.to_thread(_ensure_db, config)
+        if store.is_active(account_id):
+            _reconfigure_account_runtime(request.app, config, account_id)
     return _json_ok(_inbox_config_summary(config))
 
 
@@ -1848,7 +2469,8 @@ def _message_deletion_payload(result: MessageDeletion) -> dict[str, Any]:
 
 async def handle_inbox_sync(request: web.Request) -> web.Response:
     payload = await _read_json(request)
-    config = request.app[CONFIG_KEY]
+    account_id = _request_account_id(request)
+    config = _request_config(request)
     limit = _bounded_int(
         payload.get("limit"),
         label="Limit",
@@ -1889,9 +2511,12 @@ async def handle_inbox_sync(request: web.Request) -> web.Response:
                     junk_error = _external_error_detail(exc, inbox_config.password)
         else:
             result = await asyncio.to_thread(
-                push_service.sync_mailboxes_configured,
+                push_service.sync_mailboxes_once,
+                inbox_config,
                 limit,
                 reason="manual",
+                db_file=str(config.db_file),
+                event_scope=account_id,
             )
             inbox_inserted = result.inbox
             sent_inserted = result.sent
@@ -1941,7 +2566,7 @@ async def handle_message_delete(request: web.Request) -> web.Response:
             "invalid_field",
         )
 
-    config = request.app[CONFIG_KEY]
+    config = _request_config(request)
     inbox_config = _load_inbox_or_error(config)
     allowed_account_keys = _configured_account_keys(config)
     try:
@@ -2002,7 +2627,7 @@ async def handle_message_resolution(request: web.Request) -> web.Response:
             "missing_field",
         )
 
-    config = request.app[CONFIG_KEY]
+    config = _request_config(request)
     inbox_config = _load_inbox_or_error(config)
     allowed_account_keys = _configured_account_keys(config)
     try:
@@ -2252,12 +2877,12 @@ def _smtp_message_files_from_payload(
 
 
 async def handle_smtp_config_get(request: web.Request) -> web.Response:
-    return _json_ok(_smtp_config_summary(request.app[CONFIG_KEY]))
+    return _json_ok(_smtp_config_summary(_request_config(request)))
 
 
 async def handle_smtp_config_put(request: web.Request) -> web.Response:
     payload = await _read_json(request)
-    config = request.app[CONFIG_KEY]
+    config = _request_config(request)
     smtp_config = _smtp_config_from_payload(payload, config)
     await asyncio.to_thread(save_smtp_config, smtp_config, config.smtp_config_file)
     return _json_ok(_smtp_config_summary(config))
@@ -2265,7 +2890,7 @@ async def handle_smtp_config_put(request: web.Request) -> web.Response:
 
 async def handle_smtp_check(request: web.Request) -> web.Response:
     payload = await _read_json(request)
-    config = request.app[CONFIG_KEY]
+    config = _request_config(request)
     smtp_config = (
         _smtp_config_from_payload(payload, config)
         if payload
@@ -2283,7 +2908,8 @@ async def handle_smtp_check(request: web.Request) -> web.Response:
 
 async def handle_smtp_send(request: web.Request) -> web.Response:
     payload = await _read_json(request)
-    config = request.app[CONFIG_KEY]
+    account_id = _request_account_id(request)
+    config = _request_config(request)
     smtp_config = _load_smtp_or_error(config)
 
     to = _recipient_addresses(payload.get("to"), label="To", required=True)
@@ -2333,9 +2959,11 @@ async def handle_smtp_send(request: web.Request) -> web.Response:
     except Exception as exc:
         detail = _smtp_failure_detail(exc, smtp_config)
         raise ApiError(502, f"SMTP send failed: {detail}", "smtp_send_failed") from exc
-    push_service = request.app[INBOX_PUSH_SERVICE_KEY]
-    if push_service is not None:
-        push_service.request_sync(reason="outbound")
+    async with request.app[ICLOUD_ACCOUNT_RUNTIME_LOCK_KEY]:
+        store = request.app[ICLOUD_ACCOUNT_STORE_KEY]
+        push_service = request.app[INBOX_PUSH_SERVICE_KEY]
+        if push_service is not None and store.is_active(account_id):
+            push_service.request_sync(reason="outbound")
     return _json_ok(
         {
             "accepted": delivery.accepted,
@@ -2502,7 +3130,7 @@ async def _load_icloud_mail_account(
     config: WebConfig,
     region: str,
 ) -> dict[str, Any]:
-    account_info = await fetch_account_info(str(config.cookie_file), region)
+    account_info = await _fetch_icloud_account_info(config, region)
     if not isinstance(account_info, dict) or account_info.get("error"):
         raise ApiError(
             401,
@@ -2535,6 +3163,19 @@ def _confirmed_hidden_sender(payload: dict[str, Any]) -> str:
 
 
 def _icloud_mail_api_error(exc: ICloudMailError) -> ApiError:
+    message = str(exc).strip()
+    if (
+        exc.code == "icloud_hme_resolution_failed"
+        and "forward to address is not owned by icloud" in message.casefold()
+    ):
+        return ApiError(
+            409,
+            (
+                "当前隐藏邮件地址未转发到 iCloud 邮箱。请先启用 @icloud.com "
+                "邮箱，并将 iCloud 的“转发给”切换到该邮箱"
+            ),
+            "icloud_forward_address_not_owned",
+        )
     if exc.code == "icloud_session_invalid":
         status = 401
     elif exc.code in {
@@ -2546,12 +3187,12 @@ def _icloud_mail_api_error(exc: ICloudMailError) -> ApiError:
         status = 409
     else:
         status = 502
-    return ApiError(status, str(exc), exc.code)
+    return ApiError(status, message, exc.code)
 
 
 async def handle_icloud_mail_preview(request: web.Request) -> web.Response:
     payload = await _read_json(request)
-    config = request.app[CONFIG_KEY]
+    config = _request_config(request)
     region = _region_from(payload, config)
     recipient, reply = await _icloud_mail_target(config, payload)
     cookie = _load_icloud_mail_cookie(config, region)
@@ -2587,7 +3228,8 @@ async def handle_icloud_mail_preview(request: web.Request) -> web.Response:
 
 async def handle_icloud_mail_send(request: web.Request) -> web.Response:
     payload = await _read_json(request)
-    config = request.app[CONFIG_KEY]
+    account_id = _request_account_id(request)
+    config = _request_config(request)
     region = _region_from(payload, config)
 
     if payload.get("inlineImages"):
@@ -2693,9 +3335,11 @@ async def handle_icloud_mail_send(request: web.Request) -> web.Response:
         # Sending already succeeded; returning an error here could cause a duplicate retry.
         LOGGER.exception("Could not record the outbound Hide My Email address")
 
-    push_service = request.app[INBOX_PUSH_SERVICE_KEY]
-    if push_service is not None:
-        push_service.request_sync(reason="outbound")
+    async with request.app[ICLOUD_ACCOUNT_RUNTIME_LOCK_KEY]:
+        store = request.app[ICLOUD_ACCOUNT_STORE_KEY]
+        push_service = request.app[INBOX_PUSH_SERVICE_KEY]
+        if push_service is not None and store.is_active(account_id):
+            push_service.request_sync(reason="outbound")
 
     return _json_ok(
         {
@@ -2711,7 +3355,8 @@ async def handle_icloud_mail_send(request: web.Request) -> web.Response:
 
 async def handle_export(request: web.Request) -> web.Response:
     await _read_json(request)
-    config = request.app[CONFIG_KEY]
+    account_id = _request_account_id(request)
+    config = _request_config(request)
     outputs = await asyncio.to_thread(
         export_csv_files,
         db_file=str(config.db_file),
@@ -2721,7 +3366,7 @@ async def handle_export(request: web.Request) -> web.Response:
         {
             "name": name,
             "filename": path.name,
-            "url": f"/api/exports/{path.name}",
+            "url": f"/api/exports/{path.name}?account={quote(account_id, safe='')}",
         }
         for name, path in outputs.items()
     ]
@@ -2732,7 +3377,7 @@ async def handle_export_file(request: web.Request) -> web.StreamResponse:
     filename = request.match_info["filename"]
     if filename not in {"addresses.csv", "messages.csv"}:
         raise web.HTTPNotFound()
-    path = request.app[CONFIG_KEY].export_dir / filename
+    path = _request_config(request).export_dir / filename
     if not path.is_file():
         raise web.HTTPNotFound()
     response = web.FileResponse(path)
@@ -2752,11 +3397,14 @@ async def _inbox_push_context(app: web.Application):
         except RuntimeError:
             pass
 
-    config = app[CONFIG_KEY]
+    store = app[ICLOUD_ACCOUNT_STORE_KEY]
+    account_id = store.active_id()
+    config = store.config_for(account_id)
     service = InboxPushService(
         config.inbox_config_file,
         config.db_file,
         publish_from_thread,
+        event_scope=account_id,
     )
     app[INBOX_PUSH_SERVICE_KEY] = service
     service.start()
@@ -2780,9 +3428,16 @@ def create_app(
         ],
         client_max_size=MAX_SMTP_REQUEST_BYTES,
     )
-    app[CONFIG_KEY] = config or WebConfig.from_data_dir(Path.cwd())
+    base_config = config or WebConfig.from_data_dir(Path.cwd())
+    app[CONFIG_KEY] = base_config
+    account_store = ICloudAccountStore(base_config)
+    app[ICLOUD_ACCOUNT_STORE_KEY] = account_store
+    app[ICLOUD_ACCOUNT_RUNTIME_LOCK_KEY] = asyncio.Lock()
     app[ALLOWED_HOSTS_KEY] = frozenset({"127.0.0.1", "localhost", "::1"})
-    app[INBOX_EVENT_BROKER_KEY] = InboxEventBroker(enabled=enable_inbox_push)
+    app[INBOX_EVENT_BROKER_KEY] = InboxEventBroker(
+        enabled=enable_inbox_push,
+        active_account_id=account_store.active_id(),
+    )
     app[INBOX_PUSH_SERVICE_KEY] = None
     app[REMOTE_IMAGE_FETCH_SEMAPHORE_KEY] = asyncio.Semaphore(2)
     if enable_inbox_push:
@@ -2791,6 +3446,11 @@ def create_app(
     app.router.add_get("/api/health", handle_health)
     app.router.add_get("/api/status", handle_status)
     app.router.add_get("/api/events", handle_events)
+    app.router.add_get("/api/accounts", handle_accounts_get)
+    app.router.add_post("/api/accounts", handle_accounts_create)
+    app.router.add_put("/api/accounts/active", handle_account_activate)
+    app.router.add_patch("/api/accounts/{account_id}", handle_account_update)
+    app.router.add_delete("/api/accounts/{account_id}", handle_account_delete)
     app.router.add_get("/api/addresses", handle_addresses)
     app.router.add_patch("/api/addresses/state", handle_address_state)
     app.router.add_patch("/api/addresses/label", handle_address_label)

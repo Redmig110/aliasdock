@@ -65,12 +65,19 @@ const COMPOSE_STATEFUL_COMMANDS = new Set([
   "insertOrderedList",
 ]);
 const OUTBOUND_SYNC_RETRY_DELAYS = Object.freeze([1800, 5000]);
-const MESSAGE_VIEWER_URL = "/assets/message-viewer.html?v=2.0.0-42";
+const MESSAGE_VIEWER_URL = "/assets/message-viewer.html?v=2.0.0-43";
 
 const state = {
   view: "dashboard",
   generationMode: "reserve",
   region: localStorage.getItem("hme-region") || "global",
+  activeAccountId: localStorage.getItem("hme-account-id") || "",
+  accounts: [],
+  maxAccounts: 5,
+  accountSwitching: false,
+  accountEpoch: 0,
+  accountMutationCount: 0,
+  accountCheckRequestId: 0,
   addressFilter: "all",
   addressSearch: "",
   addressLabelEmail: null,
@@ -110,7 +117,9 @@ const state = {
     junkFolder: "",
     trashFolder: "Deleted Messages",
   },
+  inboxConfigLoadRequestId: 0,
   smtpConfig: { configured: false },
+  smtpConfigLoadRequestId: 0,
   smtpSending: false,
   smtpSendRequestId: 0,
   composeTransport: "smtp",
@@ -234,28 +243,51 @@ function formatFullTime(value) {
 }
 
 async function api(path, options = {}) {
+  const method = options.method || "GET";
+  const mutation = !new Set(["GET", "HEAD"]).has(method.toUpperCase());
+  const accountTransition = options.accountTransition === true;
+  if (mutation && state.accountSwitching && !accountTransition) {
+    const error = new Error("账户正在切换，请稍后重试");
+    error.code = "account_switch_in_progress";
+    throw error;
+  }
   const request = {
-    method: options.method || "GET",
+    method,
     headers: { Accept: "application/json" },
   };
+  if (state.activeAccountId) {
+    request.headers["X-IC-VeilMail-Account"] = state.activeAccountId;
+  }
   if (options.body !== undefined) {
     request.headers["Content-Type"] = "application/json";
     request.body = JSON.stringify(options.body);
   }
-  const response = await fetch(path, request);
-  let payload;
+  const trackMutation = mutation && !accountTransition;
+  if (trackMutation) {
+    state.accountMutationCount += 1;
+    renderAccountControls();
+  }
   try {
-    payload = await response.json();
-  } catch (_error) {
-    throw new Error(`本地服务返回了无效响应 (${response.status})`);
+    const response = await fetch(path, request);
+    let payload;
+    try {
+      payload = await response.json();
+    } catch (_error) {
+      throw new Error(`本地服务返回了无效响应 (${response.status})`);
+    }
+    if (!response.ok || !payload.ok) {
+      const error = new Error(payload?.error?.message || `请求失败 (${response.status})`);
+      error.code = payload?.error?.code || "";
+      error.status = response.status;
+      throw error;
+    }
+    return payload.data;
+  } finally {
+    if (trackMutation) {
+      state.accountMutationCount = Math.max(0, state.accountMutationCount - 1);
+      renderAccountControls();
+    }
   }
-  if (!response.ok || !payload.ok) {
-    const error = new Error(payload?.error?.message || `请求失败 (${response.status})`);
-    error.code = payload?.error?.code || "";
-    error.status = response.status;
-    throw error;
-  }
-  return payload.data;
 }
 
 function setBusy(button, busy) {
@@ -359,12 +391,89 @@ function setView(view) {
   }
 }
 
-function applyRegion(region) {
+function applyRegion(region, { persist = true } = {}) {
   state.region = region === "china" ? "china" : "global";
-  localStorage.setItem("hme-region", state.region);
+  if (persist) {
+    localStorage.setItem("hme-region", state.region);
+  }
   document.querySelectorAll("[data-region]").forEach((button) => {
     button.setAttribute("aria-pressed", String(button.dataset.region === state.region));
   });
+}
+
+function activeAccount() {
+  return state.accounts.find((account) => account.id === state.activeAccountId) || null;
+}
+
+function captureAccountContext() {
+  return { accountId: state.activeAccountId, epoch: state.accountEpoch };
+}
+
+function isCurrentAccountContext(context) {
+  return context.accountId === state.activeAccountId && context.epoch === state.accountEpoch;
+}
+
+function accountControlsBusy() {
+  return state.accountSwitching || state.accountMutationCount > 0 || state.smtpSending;
+}
+
+function applyAccountsSnapshot(snapshot) {
+  if (!snapshot) {
+    return;
+  }
+  state.accounts = Array.isArray(snapshot.accounts) ? snapshot.accounts : [];
+  state.maxAccounts = Number(snapshot.maxAccounts) || 5;
+  state.activeAccountId = snapshot.activeId || state.accounts[0]?.id || "";
+  if (state.activeAccountId) {
+    localStorage.setItem("hme-account-id", state.activeAccountId);
+  } else {
+    localStorage.removeItem("hme-account-id");
+  }
+  renderAccountControls();
+}
+
+function renderAccountControls() {
+  const select = byId("icloud-account-select");
+  if (!select) {
+    return;
+  }
+  clearElement(select);
+  state.accounts.forEach((account) => {
+    const option = document.createElement("option");
+    option.value = account.id;
+    option.textContent = account.appleId
+      ? `${account.label} · ${account.appleId}`
+      : account.label;
+    select.appendChild(option);
+  });
+  select.value = state.activeAccountId;
+  const busy = accountControlsBusy();
+  select.disabled = busy || state.accounts.length === 0;
+  byId("manage-accounts-button").disabled = busy;
+
+  const account = activeAccount();
+  if (!account) {
+    return;
+  }
+  setText("account-edit-title", account.label, "当前账户");
+  setText(
+    "account-manager-count",
+    `${state.accounts.length} / ${state.maxAccounts}`,
+    "0 / 5",
+  );
+  byId("account-edit-label").value = account.label;
+  byId("account-edit-region").value = account.region;
+  byId("account-edit-label").disabled = busy;
+  byId("account-edit-region").disabled = busy;
+  byId("account-save-button").disabled = busy;
+  byId("account-delete-button").hidden = Boolean(account.protected);
+  byId("account-delete-button").disabled = busy;
+
+  const atLimit = state.accounts.length >= state.maxAccounts;
+  byId("account-create-label").disabled = atLimit || busy;
+  byId("account-create-region").disabled = atLimit || busy;
+  byId("account-create-button").disabled = atLimit || busy;
+  byId("account-create-button").title = atLimit ? "已达到 5 个账户上限" : "添加账户";
 }
 
 function applyTheme(theme) {
@@ -398,13 +507,54 @@ function initialTheme() {
 }
 
 async function loadStatus() {
-  const requestId = ++state.statusLoadRequestId;
-  const data = await api("/api/status");
+  let requestId = ++state.statusLoadRequestId;
+  const requestedAccountId = state.activeAccountId;
+  let recoveredDeletedAccount = false;
+  let data;
+  try {
+    data = await api("/api/status");
+  } catch (error) {
+    if (error.code !== "account_not_found" || !state.activeAccountId) {
+      throw error;
+    }
+    if (
+      requestId !== state.statusLoadRequestId
+      || requestedAccountId !== state.activeAccountId
+    ) {
+      return state.status;
+    }
+    resetAccountScopedState();
+    state.activeAccountId = "";
+    localStorage.removeItem("hme-account-id");
+    requestId = ++state.statusLoadRequestId;
+    data = await api("/api/status");
+    recoveredDeletedAccount = true;
+  }
   if (requestId !== state.statusLoadRequestId) {
     return state.status;
   }
   state.status = data;
+  applyAccountsSnapshot(data.accounts);
+  applyRegion(data.region);
   renderStatus();
+  if (recoveredDeletedAccount) {
+    const results = await Promise.allSettled([
+      loadAddresses(),
+      loadMessages(),
+      loadRecentMessages(),
+      loadInboxConfig(),
+      loadSmtpConfig(),
+    ]);
+    connectInboxEvents();
+    const failure = results.find((result) => result.status === "rejected");
+    if (failure) {
+      toast(
+        "账户数据加载失败",
+        failure.reason?.message || "请稍后重试",
+        "error",
+      );
+    }
+  }
   return data;
 }
 
@@ -460,6 +610,7 @@ function renderInboxPushStatus(push = {}) {
     unconfigured: "等待配置",
     stopped: "监听已停止",
     disabled: "推送已关闭",
+    inactive: "账户未激活",
   };
   element.querySelector("span:last-child").textContent = labels[status] || "连接异常";
   element.classList.toggle("is-ready", status === "connected");
@@ -474,6 +625,288 @@ function renderInboxPushStatus(push = {}) {
   element.title = push.lastError
     ? `IMAP 实时收信：${push.lastError}`
     : `IMAP 实时收信：${labels[status] || status}`;
+}
+
+function resetAccountScopedState() {
+  state.accountEpoch += 1;
+  state.statusLoadRequestId += 1;
+  state.addressLoadRequestId += 1;
+  state.messageLoadRequestId += 1;
+  state.recentMessageLoadRequestId += 1;
+  state.messageDetailRequestId += 1;
+  state.inboxConfigLoadRequestId += 1;
+  state.smtpConfigLoadRequestId += 1;
+  state.smtpSendRequestId += 1;
+  state.accountCheckRequestId += 1;
+  state.outboundMailboxSyncRequestId += 1;
+  window.clearTimeout(state.messageSearchTimer);
+  window.clearTimeout(state.inboxPushRefreshTimer);
+  window.clearTimeout(state.outboundMailboxSyncTimer);
+  state.pendingInboxPushEvent = null;
+  state.inboxEventSource?.close();
+  state.inboxEventSource = null;
+  state.addresses = [];
+  state.messages = [];
+  state.recentMessages = [];
+  state.selectedMessageIds.clear();
+  state.blockedMessageIds.clear();
+  state.currentMessageDetail = null;
+  state.messageLoading = false;
+  state.messageLoadError = false;
+  state.status = null;
+  state.inboxConfig = {
+    configured: false,
+    folder: "INBOX",
+    sentFolder: "",
+    junkFolder: "",
+    trashFolder: "Deleted Messages",
+  };
+  state.smtpConfig = { configured: false };
+  state.composePendingIcloudSend = null;
+
+  byId("cookie-form").reset();
+  byId("inbox-config-form").reset();
+  byId("smtp-config-form").reset();
+  setText("account-apple-id", "尚未检查");
+  setText("account-name", "-");
+  setText("account-region", "-");
+  setText("account-maildomain", "-");
+  setText("metric-addresses", 0);
+  setText("metric-unused", 0);
+  setText("metric-messages", 0);
+  setText("metric-codes", 0);
+  renderAddresses();
+  renderRecentAddresses();
+  renderMessages();
+  renderCodes();
+  renderRecentCodes();
+  resetGeneratedOutput();
+  resetComposeForm();
+  closeCompose();
+
+  ["address-label-dialog", "message-detail-dialog", "icloud-send-confirm-dialog"]
+    .forEach((id) => {
+      const dialog = byId(id);
+      if (dialog?.open && typeof dialog.close === "function") {
+        dialog.close();
+      }
+    });
+}
+
+async function reloadActiveAccount() {
+  const results = await Promise.allSettled([
+    loadStatus(),
+    loadAddresses(),
+    loadMessages(),
+    loadRecentMessages(),
+    loadInboxConfig(),
+    loadSmtpConfig(),
+  ]);
+  connectInboxEvents();
+  const failure = results.find((result) => result.status === "rejected");
+  if (failure) {
+    throw failure.reason;
+  }
+}
+
+async function switchAccount(accountId) {
+  if (
+    accountControlsBusy()
+    || !accountId
+    || accountId === state.activeAccountId
+  ) {
+    renderAccountControls();
+    return;
+  }
+  const previousId = state.activeAccountId;
+  let activated = false;
+  state.accountSwitching = true;
+  renderAccountControls();
+  try {
+    const result = await api("/api/accounts/active", {
+      method: "PUT",
+      body: { id: accountId },
+      accountTransition: true,
+    });
+    activated = true;
+    applyAccountsSnapshot(result);
+    applyRegion(activeAccount()?.region || "global");
+    resetAccountScopedState();
+    await reloadActiveAccount();
+    toast("账户已切换", activeAccount()?.label || "iCloud 账户");
+  } catch (error) {
+    if (!activated) {
+      state.activeAccountId = previousId;
+      localStorage.setItem("hme-account-id", previousId);
+      toast("账户切换失败", error.message, "error");
+    } else {
+      toast("账户数据加载失败", error.message, "error");
+    }
+  } finally {
+    state.accountSwitching = false;
+    renderAccountControls();
+  }
+}
+
+async function handleRegionChange(region) {
+  if (accountControlsBusy() || !state.activeAccountId || region === state.region) {
+    return;
+  }
+  const context = captureAccountContext();
+  const previousRegion = state.region;
+  applyRegion(region);
+  try {
+    const result = await api(`/api/accounts/${encodeURIComponent(context.accountId)}`, {
+      method: "PATCH",
+      body: { region: state.region },
+    });
+    if (!isCurrentAccountContext(context)) {
+      return;
+    }
+    applyAccountsSnapshot(result);
+    if (state.status) {
+      state.status.region = state.region;
+    }
+  } catch (error) {
+    applyRegion(previousRegion);
+    toast("区域更新失败", error.message, "error");
+  }
+}
+
+function openAccountManager() {
+  renderAccountControls();
+  const dialog = byId("account-manager-dialog");
+  if (typeof dialog.showModal === "function") {
+    if (!dialog.open) {
+      dialog.showModal();
+    }
+  } else {
+    dialog.setAttribute("open", "");
+  }
+  window.requestAnimationFrame(() => {
+    byId("account-edit-label").focus();
+    byId("account-edit-label").select();
+  });
+}
+
+function closeAccountManager() {
+  const dialog = byId("account-manager-dialog");
+  if (dialog.open && typeof dialog.close === "function") {
+    dialog.close();
+  } else {
+    dialog.removeAttribute("open");
+  }
+}
+
+async function handleAccountEdit(event) {
+  event.preventDefault();
+  if (!state.activeAccountId) {
+    return;
+  }
+  const context = captureAccountContext();
+  const accountId = context.accountId;
+  const button = byId("account-save-button");
+  try {
+    const result = await withBusy(button, () => api(
+      `/api/accounts/${encodeURIComponent(accountId)}`,
+      {
+        method: "PATCH",
+        body: {
+          label: byId("account-edit-label").value.trim(),
+          region: byId("account-edit-region").value,
+        },
+      },
+    ));
+    if (!isCurrentAccountContext(context)) {
+      return;
+    }
+    applyAccountsSnapshot(result);
+    applyRegion(activeAccount()?.region || state.region);
+    if (state.status) {
+      state.status.region = state.region;
+    }
+    toast("账户设置已保存", activeAccount()?.label || "当前账户");
+  } catch (_error) {
+    // withBusy reports the error.
+  } finally {
+    renderAccountControls();
+  }
+}
+
+async function handleAccountCreate(event) {
+  event.preventDefault();
+  if (accountControlsBusy()) {
+    return;
+  }
+  const button = byId("account-create-button");
+  state.accountSwitching = true;
+  renderAccountControls();
+  try {
+    const result = await withBusy(button, () => api("/api/accounts", {
+      method: "POST",
+      body: {
+        label: byId("account-create-label").value.trim(),
+        region: byId("account-create-region").value,
+      },
+      accountTransition: true,
+    }));
+    applyAccountsSnapshot(result);
+    applyRegion(result.account.region);
+    resetAccountScopedState();
+    byId("account-create-form").reset();
+    try {
+      await reloadActiveAccount();
+    } catch (error) {
+      toast("账户已添加，数据加载失败", error.message, "error");
+    }
+    toast("账户已添加", result.account.label);
+  } catch (_error) {
+    // withBusy reports the error.
+  } finally {
+    state.accountSwitching = false;
+    renderAccountControls();
+  }
+}
+
+async function handleAccountDelete() {
+  const account = activeAccount();
+  if (!account || account.protected) {
+    return;
+  }
+  const confirmed = await confirmAction(
+    `永久删除“${account.label}”及其本地地址、邮件和凭据？该操作无法撤销。`,
+    "删除账户",
+  );
+  if (!confirmed) {
+    return;
+  }
+  if (accountControlsBusy() || account.id !== state.activeAccountId) {
+    renderAccountControls();
+    return;
+  }
+  const button = byId("account-delete-button");
+  state.accountSwitching = true;
+  renderAccountControls();
+  try {
+    const result = await withBusy(button, () => api(
+      `/api/accounts/${encodeURIComponent(account.id)}`,
+      { method: "DELETE", accountTransition: true },
+    ));
+    applyAccountsSnapshot(result);
+    applyRegion(activeAccount()?.region || "global");
+    resetAccountScopedState();
+    try {
+      await reloadActiveAccount();
+    } catch (error) {
+      toast("账户已删除，数据加载失败", error.message, "error");
+    }
+    toast("账户已删除", account.label);
+  } catch (_error) {
+    // withBusy reports the error.
+  } finally {
+    state.accountSwitching = false;
+    renderAccountControls();
+  }
 }
 
 async function loadAddresses() {
@@ -1431,7 +1864,7 @@ function handleMessageDetailViewerMessage(event) {
         type: "ic-veilmail:render-message",
         html: state.currentMessageDetail.body_html,
         allowRemoteImages: state.messageDetailRemoteImages,
-        imageProxyBase: `/api/messages/${encodeURIComponent(state.currentMessageDetail.id)}/image`,
+        imageProxyBase: `/api/messages/${encodeURIComponent(state.currentMessageDetail.id)}/image?account=${encodeURIComponent(state.activeAccountId)}`,
         renderKey: currentMessageDetailRenderKey(),
       },
       "*",
@@ -1549,11 +1982,17 @@ async function openMessageDetail(row) {
 }
 
 async function openReplyFromRow(row) {
+  const context = captureAccountContext();
   try {
     const detail = await api(`/api/messages/${encodeURIComponent(row.id)}`);
+    if (!isCurrentAccountContext(context)) {
+      return;
+    }
     openReplyCompose(detail);
   } catch (error) {
-    toast("无法回复邮件", error.message, "error");
+    if (isCurrentAccountContext(context)) {
+      toast("无法回复邮件", error.message, "error");
+    }
   }
 }
 
@@ -1709,6 +2148,18 @@ function renderRecentCodes() {
   });
 }
 
+function resetGeneratedOutput() {
+  const output = byId("generation-output");
+  clearElement(output);
+  const empty = document.createElement("div");
+  empty.className = "empty-state compact-empty";
+  empty.appendChild(makeIcon("mail-plus"));
+  empty.appendChild(createTextElement("strong", "", "等待生成"));
+  empty.appendChild(createTextElement("span", "", "新地址将出现在这里"));
+  output.appendChild(empty);
+  renderIcons(output);
+}
+
 function renderGenerated(result) {
   const output = byId("generation-output");
   clearElement(output);
@@ -1774,6 +2225,7 @@ function setGenerationMode(mode) {
 
 async function handleGenerate(event) {
   event.preventDefault();
+  const context = captureAccountContext();
   const button = byId("generate-button");
   const label = byId("generate-label").value.trim();
   const count = Number.parseInt(byId("generate-count").value, 10);
@@ -1788,6 +2240,9 @@ async function handleGenerate(event) {
       method: "POST",
       body,
     }));
+    if (!isCurrentAccountContext(context)) {
+      return;
+    }
     renderGenerated(result);
     if (mailRouteMode) {
       const routes = Array.isArray(result.routes) ? result.routes : [];
@@ -1901,6 +2356,7 @@ function scheduleInboxPushRefresh(event) {
 }
 
 async function refreshInboxFromPush() {
+  const context = captureAccountContext();
   if (state.messageBatchBusy || state.inboxSyncing || state.messageLoading) {
     state.inboxPushRefreshTimer = window.setTimeout(refreshInboxFromPush, 800);
     return;
@@ -1908,12 +2364,18 @@ async function refreshInboxFromPush() {
 
   const event = state.pendingInboxPushEvent;
   state.pendingInboxPushEvent = null;
+  if (event?.accountId && event.accountId !== context.accountId) {
+    return;
+  }
   const results = await Promise.allSettled([
     loadStatus(),
     loadMessages({ preserveSelection: true, preserveExisting: true }),
     loadRecentMessages(),
     loadAddresses(),
   ]);
+  if (!isCurrentAccountContext(context)) {
+    return;
+  }
   const failure = results.find((result) => result.status === "rejected");
   if (failure) {
     toast(
@@ -1939,11 +2401,20 @@ function connectInboxEvents() {
     return;
   }
   state.inboxEventSource?.close();
-  const eventSource = new EventSource("/api/events");
+  const accountId = state.activeAccountId;
+  const eventPath = accountId
+    ? `/api/events?account=${encodeURIComponent(accountId)}`
+    : "/api/events";
+  const eventSource = new EventSource(eventPath);
   state.inboxEventSource = eventSource;
+  const isCurrentSource = (payload = null) => (
+    state.inboxEventSource === eventSource
+    && state.activeAccountId === accountId
+    && (!payload?.accountId || payload.accountId === accountId)
+  );
   eventSource.addEventListener("inbox_status", (event) => {
     const payload = parseInboxEvent(event);
-    if (!payload) {
+    if (!payload || !isCurrentSource(payload)) {
       return;
     }
     if (state.status) {
@@ -1956,11 +2427,14 @@ function connectInboxEvents() {
   });
   eventSource.addEventListener("inbox_updated", (event) => {
     const payload = parseInboxEvent(event);
-    if (payload) {
+    if (payload && isCurrentSource(payload)) {
       scheduleInboxPushRefresh(payload);
     }
   });
   eventSource.onerror = () => {
+    if (!isCurrentSource()) {
+      return;
+    }
     const current = state.status?.inboxPush;
     if (current?.status === "connected") {
       renderInboxPushStatus({
@@ -2005,23 +2479,32 @@ async function handleCookieCapture() {
 
 async function handleAccountCheck() {
   const button = byId("check-account-button");
+  const requestId = ++state.accountCheckRequestId;
   try {
     const account = await withBusy(button, () => api("/api/account/check", {
       method: "POST",
       body: { region: state.region },
     }));
+    if (requestId !== state.accountCheckRequestId) {
+      return;
+    }
     setText("account-apple-id", account.appleId, "未知");
     setText("account-name", account.name, "未知");
     setText("account-region", account.region === "china" ? "中国大陆" : "全球", "-");
     setText("account-maildomain", account.maildomain, "默认");
     toast("账户检查完成", account.available ? "Hide My Email 可用" : "未检测到 Hide My Email 权限");
+    await loadStatus();
   } catch (_error) {
     // withBusy reports the error.
   }
 }
 
 async function loadInboxConfig() {
+  const requestId = ++state.inboxConfigLoadRequestId;
   const config = await api("/api/inbox/config");
+  if (requestId !== state.inboxConfigLoadRequestId) {
+    return state.inboxConfig;
+  }
   state.inboxConfig = {
     configured: Boolean(config.configured),
     folder: config.folder || "INBOX",
@@ -2044,6 +2527,13 @@ async function loadInboxConfig() {
   byId("imap-junk-folder").value = state.inboxConfig.junkFolder;
   byId("imap-trash-folder").value = state.inboxConfig.trashFolder;
   if (!config.configured) {
+    byId("inbox-config-form").reset();
+    byId("imap-port").value = "993";
+    byId("imap-folder").value = "INBOX";
+    byId("imap-sent-folder").value = "";
+    byId("imap-junk-folder").value = "";
+    byId("imap-trash-folder").value = "Deleted Messages";
+    byId("imap-username").placeholder = "";
     renderMessages();
     return config;
   }
@@ -2174,7 +2664,11 @@ function updateComposeAvailability() {
 }
 
 async function loadSmtpConfig() {
+  const requestId = ++state.smtpConfigLoadRequestId;
   const config = await api("/api/smtp/config");
+  if (requestId !== state.smtpConfigLoadRequestId) {
+    return state.smtpConfig;
+  }
   state.smtpConfig = config;
   if (config.configured) {
     byId("smtp-host").value = config.host || "smtp.mail.me.com";
@@ -2183,9 +2677,11 @@ async function loadSmtpConfig() {
     byId("smtp-username").placeholder = config.account || "已保存账户";
     byId("smtp-security").value = config.security || "starttls";
   } else {
-    byId("smtp-host").value ||= "smtp.mail.me.com";
-    byId("smtp-port").value ||= "587";
-    byId("smtp-security").value ||= "starttls";
+    byId("smtp-config-form").reset();
+    byId("smtp-host").value = "smtp.mail.me.com";
+    byId("smtp-port").value = "587";
+    byId("smtp-username").placeholder = "";
+    byId("smtp-security").value = "starttls";
   }
   updateComposeAvailability();
   return config;
@@ -2960,6 +3456,7 @@ function closeCompose() {
 
 function setComposeSending(sending) {
   state.smtpSending = sending;
+  renderAccountControls();
   const form = byId("compose-form");
   form.setAttribute("aria-busy", String(sending));
   form.querySelectorAll("input, textarea, button, select").forEach((control) => {
@@ -3034,6 +3531,7 @@ function showIcloudSendConfirmation(body, preview, attachmentFiles) {
 }
 
 async function previewIcloudSend(body, attachmentFiles) {
+  const context = captureAccountContext();
   const requestId = ++state.smtpSendRequestId;
   let preview;
   setComposeSending(true);
@@ -3047,14 +3545,19 @@ async function previewIcloudSend(body, attachmentFiles) {
       },
     });
   } catch (error) {
-    toast("无法确认隐藏地址", error.message, "error");
+    if (isCurrentAccountContext(context)) {
+      toast("无法确认隐藏地址", error.message, "error");
+    }
     return false;
   } finally {
     if (requestId === state.smtpSendRequestId) {
       setComposeSending(false);
     }
   }
-  if (requestId !== state.smtpSendRequestId) {
+  if (
+    requestId !== state.smtpSendRequestId
+    || !isCurrentAccountContext(context)
+  ) {
     return false;
   }
   showIcloudSendConfirmation(body, preview, attachmentFiles);
@@ -3139,6 +3642,7 @@ async function submitComposeMessage(
   body,
   { attachmentFiles = state.composeAttachments, transport, preview = null },
 ) {
+  const context = captureAccountContext();
   const requestId = ++state.smtpSendRequestId;
   let result;
   setComposeSending(true);
@@ -3151,6 +3655,9 @@ async function submitComposeMessage(
         body.inlineImages = inlineImages;
       }
     }
+    if (!isCurrentAccountContext(context)) {
+      return false;
+    }
     const endpoint = transport === "icloud"
       ? "/api/icloud/mail/send"
       : "/api/smtp/send";
@@ -3159,9 +3666,11 @@ async function submitComposeMessage(
       body,
     });
   } catch (error) {
-    toast("操作未完成", error.message, "error");
-    if (error.code === "icloud_sender_changed") {
-      closeIcloudSendConfirmation();
+    if (isCurrentAccountContext(context)) {
+      toast("操作未完成", error.message, "error");
+      if (error.code === "icloud_sender_changed") {
+        closeIcloudSendConfirmation();
+      }
     }
     return false;
   } finally {
@@ -3169,7 +3678,10 @@ async function submitComposeMessage(
       setComposeSending(false);
     }
   }
-  if (requestId !== state.smtpSendRequestId) {
+  if (
+    requestId !== state.smtpSendRequestId
+    || !isCurrentAccountContext(context)
+  ) {
     return false;
   }
   if (transport === "smtp" && result.rejected) {
@@ -3414,6 +3926,19 @@ function bindFilters() {
 }
 
 function bindActions() {
+  byId("icloud-account-select").addEventListener("change", (event) => {
+    switchAccount(event.target.value);
+  });
+  byId("manage-accounts-button").addEventListener("click", openAccountManager);
+  byId("account-manager-close-button").addEventListener("click", closeAccountManager);
+  byId("account-edit-form").addEventListener("submit", handleAccountEdit);
+  byId("account-create-form").addEventListener("submit", handleAccountCreate);
+  byId("account-delete-button").addEventListener("click", handleAccountDelete);
+  byId("account-manager-dialog").addEventListener("cancel", (event) => {
+    if (state.accountSwitching) {
+      event.preventDefault();
+    }
+  });
   byId("generate-mode-reserve").addEventListener("click", () => {
     setGenerationMode("reserve");
   });
@@ -3578,7 +4103,7 @@ function bindActions() {
     applyTheme(document.documentElement.dataset.theme === "dark" ? "light" : "dark");
   });
   document.querySelectorAll("[data-region]").forEach((button) => {
-    button.addEventListener("click", () => applyRegion(button.dataset.region));
+    button.addEventListener("click", () => handleRegionChange(button.dataset.region));
   });
 }
 
@@ -3591,14 +4116,17 @@ async function initialize() {
     bindActions();
     renderIcons();
 
-    const results = await Promise.allSettled([
-      loadStatus(),
-      loadAddresses(),
-      loadMessages(),
-      loadRecentMessages(),
-      loadInboxConfig(),
-      loadSmtpConfig(),
-    ]);
+    const statusResults = await Promise.allSettled([loadStatus()]);
+    const scopedResults = statusResults[0].status === "fulfilled"
+      ? await Promise.allSettled([
+        loadAddresses(),
+        loadMessages(),
+        loadRecentMessages(),
+        loadInboxConfig(),
+        loadSmtpConfig(),
+      ])
+      : [];
+    const results = [...statusResults, ...scopedResults];
     const failure = results.find((result) => result.status === "rejected");
     if (failure) {
       byId("service-status").classList.remove("is-ready");
